@@ -12,7 +12,8 @@ Every figure below is marked **measured in game**, **measured in a benchmark** (
 4. **Store-site instrumentation is feasible but is a correctness tool, not a speed one.** The patching machinery exists; the six sites are not recorded anywhere in this repository; a hook would cost about 0.2 to 0.8 ms a frame (estimated from the measured mark cost). Its real value is that it would see writes to entries no bound table covers, which heap-indexing shaders read and which today's check misses by design.
 5. **`miss_uncacheable` is not a cache failure.** It is the label the quick path's mirrors are counted under: 54,664 a frame against 54,512 quick mirrors (measured in game).
 6. **A correctness trap found on the way:** "skip the mark if the bit is already set" (the natural way to coalesce repeated writes) can lose a store: on arm64 with relaxed ordering it did in 3 benchmark runs of 5. The mark must be an unconditional locked instruction, placed after the store.
-7. **No dirty-tracking prototype was built**, because the evidence does not support one for speed. What was built instead is the measuring tool that was missing: `BAREMETAL_TRACE_MIRROR_COST=1`, which times the pieces of the mirror path from inside the process (a sampler may not be attached to a game run), with a test, and a benchmark that models the measured frame.
+7. **The fix that the measurements did support is built:** `BAREMETAL_MIRROR_CACHE_KEEP=1` (below) stops the mirror cache being emptied at every pool-table change, the cause of about 4,000 decodes a frame. Not yet measured in the game.
+8. **No dirty-tracking prototype was built**, because the evidence does not support one for speed. What was built instead is the measuring tool that was missing: `BAREMETAL_TRACE_MIRROR_COST=1`, which times the pieces of the mirror path from inside the process (a sampler may not be attached to a game run), with a test, and a benchmark that models the measured frame.
 
 ## Run E1: the split measured in the game (2026-11-30, 22:57:59 to 23:01:07 UTC)
 
@@ -56,6 +57,38 @@ The usual recipe with `BAREMETAL_TRACE_FRAME_TIME=1`, same binary, log `runs/202
 | `follow_title_pages` | 5.2 ms, 94,235 entries visited |
 
 They match D1 almost figure for figure, so yesterday's baseline stands on current code. Against E1's 34.6 ms for the same path without the frame-time trace, the traced `remirror` (52.1 ms) carries roughly 15 ms of trace cost and heat.
+
+## Run E5: why the general path decodes (2026-11-30, 23:16:01 to 23:19:02 UTC)
+
+The cost trace with its second line (binary from `b2cc6763`), no frame-time trace, log `runs/20261130-231422-Moshnp`, 640 frames, three ambient passes encoded. The Mac was warmer than in E1: frame 254 ms median (3.9 fps), the mirror path 51.6 ms a frame with the same counts as E1 (so E1 against E5 is a measure of heat, 215 against 254 ms with the same switches, not of anything else). What the cache held when each general mirror began, a frame:
+
+| | a frame |
+|---|---:|
+| Replayed from a usable snapshot | 20,941 |
+| Texture view decoded: **no snapshot** | 1,851 |
+| Typed buffer view decoded: **no snapshot** | 2,206 |
+| Decoded with a snapshot of an earlier pool-table generation still there | 65 (46 texture, 19 buffer with its pages unmoved) |
+| Decoded because the resource changed | 13 |
+| Pool-table changes / pools released | 1.8 / 0 |
+
+- **My first reading was wrong in its mechanism.** I expected snapshots found stale in place; almost none are. The snapshots are gone.
+- **Why they are gone (read in the code, then reproduced):** `NativeHost::refresh_spans`, which starts every `execute`, drops *every* snapshot made under an earlier pool-table generation as soon as the generation moves. The world changes the pool table about twice a frame (streaming), with no pool released, so about twice a frame the whole working set (3,133 records) is thrown away and decoded again on next use. `world_mix_mirror_benchmark` with two unrelated pool-table changes a frame reproduces the game's signature: 1,678 texture and 2,800 typed decodes a frame with no snapshot.
+- **The frame-time trace's "stale" and "cold" labels** (2,437 and 2,061 in E2) are history, not cause: "stale" means the record's snapshot was dropped at some earlier time.
+
+## The prototype: `BAREMETAL_MIRROR_CACHE_KEEP=1` (built, tested, not yet measured in the game)
+
+A pool-table change drops only the snapshots it can have touched. Kept, and stamped with the new generation:
+
+- a buffer view over title memory with a followed range (one pool run or a wrap), when no range in the pool table's change log (`PoolTable::changed_since`) reaches the view's range rounded out to 64 KiB pages;
+- a view of one registered texture: its decode reads the texture registered under the view's resource and never the pool table, and the stamp's resource version already says when that registration changes.
+
+Everything else is dropped as before: views through spans, null views left for gaps, views that name no single resource; and every snapshot when the log does not reach back to the last look, or a released pool is still to be forgotten. A kept buffer view takes the signature of its mappings again before its next replay (a mapping cut beside it changes the signature though its own pages did not move).
+
+- **Off by default**, experimental, in the registry and the docs; the existing behaviour is the reference path.
+- **Tests:** `a_pool_change_keeps_the_snapshots_it_cannot_have_touched` (what is kept and what is not, and after a pool release nothing), and `kept_snapshots_match_the_dropping_host_through_random_changes`: a keeping host against a dropping one over the same records through 2,500 random steps of writes, remaps, unmaps, pool releases and buffer and texture changes, with the same backend entries and details, stamps, retries and per-entry notes after every step. Both tests fail when the rule is broken on purpose (keeping every buffer view; not re-signing), so they have teeth. Suite: 899 passed one at a time; both clippy lints and the policy check clean.
+- **Benchmark (native, fake backend, two pool-table changes a frame):** 10.87 ms a frame without the switch, 8.70 ms with it (20 % less); decodes fall from about 4,500 to about 550 a frame.
+- **Expected in the game (estimate):** if the 4,000 decodes become replays, about 9 of E1's 34.6 ms (4,070 x (2.6 us mean - 0.25 us)), about 4 % of the frame. Typed views made by the backend (1,013 a frame) should fall too. *Unproven until the A/B.*
+- **What it does not prove:** that a texture's registration always changes when what the entry must show changes. That is the one assumption (stated in the code); the picture has to be watched with the switch on.
 
 ## 1. The pipeline as it is, and where it spends
 
