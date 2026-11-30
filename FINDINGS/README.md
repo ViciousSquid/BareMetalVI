@@ -8,7 +8,7 @@ Remotes in the local clone: `origin` is this private repository, `upstream` is B
 
 **Layout.** The root is BareMetalVI's workspace (`crates/`, `apps/`, `tools/`). `victory/` is VIctory-macOS (ViciousSquid/VIctory-macOS up to `1f4e990a`, which included pragyaangaur/VIctory-macOS `main` as merged on 2026-11-30), imported with `git subtree` so its history is kept; it is its own Cargo workspace and builds and runs from inside `victory/` as before (`victory/setup.sh`, `victory/tools/macos/victory.sh`). Its other branches are kept as `victory-archive/*` (low-power profile, runtime-patch-data, two local backups). The public ViciousSquid/VIctory-macOS fork is retired. To take a later pragyaangaur/VIctory-macOS change: `git subtree pull --prefix=victory https://github.com/pragyaangaur/VIctory-macOS.git main`. Ten VIctory files of types the asset policy does not list (Wine patches, SVG drawings, its BCPack tables, the wide-store list, a marker and a Python script) are named one by one in `xtask/src/policy.rs` `EXCEPTIONS`, each with its reason.
 
-**Next session: start with [NEXT-SESSION.md](NEXT-SESSION.md).**
+**Next session: start with [NEXT-SESSION.md](NEXT-SESSION.md), then [CONTRIBUTING-UPSTREAM.md](CONTRIBUTING-UPSTREAM.md) (how to contribute back to BareMetalVI, including Discord).**
 
 ## Why this base
 

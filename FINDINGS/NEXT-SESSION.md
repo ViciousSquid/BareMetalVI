@@ -2,6 +2,8 @@
 
 **Written:** 2026-11-30, end of session. Read this first, then [README.md](README.md) (the fork's full handoff and investigation log). VIctory-macOS's own history is in [`victory/FINDINGS/`](../victory/FINDINGS/).
 
+**Since 2026-11-30 the owner works with the BareMetalVI team: keep this private fork, but contribute everything back to https://github.com/BareMetalVI/BareMetalVI. Read [CONTRIBUTING-UPSTREAM.md](CONTRIBUTING-UPSTREAM.md) before any commit, PR or Discord post** (no AI attribution lines in commits or PRs; code via a GitHub fork named other than `BareMetalVI` and a draft PR to `dev`; test reports as PR comments and #test-reports forum posts using the channel template).
+
 ## The goal
 
 15+ fps in the world on the owner's **M5 MacBook Air (24 GB, fanless, 10-core GPU, macOS 26.7.2)**, using one fork that combines BareMetalVI and VIctory-macOS where appropriate, optimised for Apple Silicon's unified memory. **Picture parity with VIctory-macOS comes before speed.**
@@ -28,7 +30,7 @@
 - **Check a diagnostic actually fires (its log line) before asking for a run** (BM7 lesson).
 - **Keep `FINDINGS/` updated after every run, then commit and push** (the owner asked for this).
 - **Repository policy** (`cargo xtask policy` must pass): no `.py` files (wrap Python in `.sh` like `FINDINGS/scripts/window.sh`), nothing from the title (no disassembly, dumps, shaders, screenshots), files under 512 KiB. `HANDOFF.md` is git-ignored by upstream's `.gitignore`.
-- **Sharing with upstream:** test reports go as a **comment on the PR they test** and/or a **new post in the Discord forum #test-reports** (one post per test run; the channel's template: Build/commit, Mac, Native or CrossOver, Save/scene, FPS, Works?, What broke, Logs or screenshot; tags Native/CrossOver + Works/Crash/Graphics/Performance/Audio). Not in #dev-chat, no gists, no captures in PRs. Code goes as a branch on a **GitHub fork in BareMetalVI's network** plus a draft PR to `dev`. This private repo was created, not forked, so it cannot open PRs: fork under another name (e.g. `ViciousSquid/BareMetalVI-pr`), push only that change, draft PR, `Refs #…`. Ask the owner before posting anything.
+- **Sharing with upstream (details in CONTRIBUTING-UPSTREAM.md):** test reports go as a **comment on the PR they test** and/or a **new post in the Discord forum #test-reports** (one post per test run; the channel's template: Build/commit, Mac, Native or CrossOver, Save/scene, FPS, Works?, What broke, Logs or screenshot; tags Native/CrossOver + Works/Crash/Graphics/Performance/Audio). Not in #dev-chat, no gists, no captures in PRs. Code goes as a branch on a **GitHub fork in BareMetalVI's network** plus a draft PR to `dev`. This private repo was created, not forked, so it cannot open PRs: fork under another name (e.g. `ViciousSquid/BareMetalVI-pr`), push only that change, draft PR, `Refs #…`. Ask the owner before posting anything.
 - **Discord via computer use:** background typing does not register in Discord's editor; full-screen keystrokes are needed (ask for full-screen control). Use shift+Return for line breaks; beware macOS's "double space adds a full stop" inside code blocks.
 
 ## How to run and measure
