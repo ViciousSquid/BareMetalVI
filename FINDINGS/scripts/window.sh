@@ -53,12 +53,14 @@ STAGE = re.compile(r"([a-z][a-z ]*?) (\d+)/(\d+)/(\d+)/(\d+)(?:, |$)")
 FRAMELOG = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?)Z .*native draws so far frame=(\d+) ")
 WHY = re.compile(r"([a-z][a-z ]*?) (\d+)(?:, |$)")
 COST = re.compile(r"descriptor mirror cost: .*?: (.*)$")
+DECODES = re.compile(r"descriptor mirror decodes: .*?: (.*?)(?: frame=\d+)?$")
+DECODE_FIELD = re.compile(r"(\w+)=([0-9.]+)")
 COST_PIECE = re.compile(r"(\w+)=([0-9.]+)x([0-9.]+)ns=([0-9.]+)ms")
 COST_FIELD = re.compile(r"(?:^| )(tables|total|clock_ns|compared|compare_entry_ns)=([0-9.]+)")
 
 
 def window(path):
-    on, vic, bm, fresh, giveups, trace, blocks, cost = False, [], [], 0, 0, [], [], []
+    on, vic, bm, fresh, giveups, trace, blocks, cost, decodes = False, [], [], 0, 0, [], [], [], []
     with open(path, errors="replace") as f:
         for line in f:
             line = ANSI.sub("", line)
@@ -78,6 +80,10 @@ def window(path):
                 from datetime import datetime
                 blocks.append((datetime.fromisoformat(m.group(1)).timestamp(), int(m.group(2))))
                 continue
+            m = DECODES.search(line)
+            if m:
+                decodes.append(m.group(1))
+                continue
             m = COST.search(line)
             if m:
                 cost.append(m.group(1))
@@ -94,7 +100,7 @@ def window(path):
             if m:
                 t, _fps, ms, prep, gpu, back, draws = m.groups()
                 vic.append((t, float(ms), float(prep), float(gpu), float(back), int(draws)))
-    return vic, bm, fresh, giveups, trace, blocks, cost
+    return vic, bm, fresh, giveups, trace, blocks, cost, decodes
 
 
 def med(rows, key):
@@ -103,7 +109,7 @@ def med(rows, key):
 
 
 for path in sys.argv[1:]:
-    vic, bm, fresh, giveups, trace, blocks, cost = window(path)
+    vic, bm, fresh, giveups, trace, blocks, cost, decodes = window(path)
     # Frame time from the frame log alone: each pair of neighbouring lines is one block.
     per = [1000 * (t1 - t0) / (f1 - f0) for (t0, f0), (t1, f1) in zip(blocks, blocks[1:]) if f1 > f0]
     if per:
@@ -136,6 +142,15 @@ for path in sys.argv[1:]:
                 f"{kind} {c / n:.0f} x {1e6 * ms / c if c else 0:.0f} = {ms / n:.2f}"
                 for kind, (c, ms) in sorted(pieces.items(), key=lambda kv: -kv[1][1])
             )
+        )
+    if decodes:
+        sums = {}
+        for line in decodes:
+            for key, v in DECODE_FIELD.findall(line):
+                sums[key] = sums.get(key, 0.0) + float(v)
+        print(
+            f"  general mirrors by what the cache held, a frame ({len(decodes)} lines): "
+            + ", ".join(f"{key} {v / len(decodes):.1f}" for key, v in sums.items())
         )
     name = path.rsplit("/", 1)[-1]
     if bm:
