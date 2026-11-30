@@ -41,13 +41,25 @@ Same window view in the prologue cell (user screenshots, not kept here). VIctory
 - Host CPU work under the lock: 150–179 ms. It must shrink and overlap with GPU work. Descriptor mirroring (`mirrors`, `remirror`, `hold_sync`) and submission (`hold_submit`) are the largest parts. Upstream's `docs/host-lock-*-pass.md` record earlier cuts.
 - The title's own CPU work: about 56 ms a frame on a 16 GB M5 Air under VIctory with draws left out (upstream VIctory-macOS `docs/m5-air.md`). It fits, barely; the arm64 recompile (`--lifted`) may be needed to keep it there.
 
+## Status at the end of 2026-11-30
+
+- **One repository.** BareMetalVI at the root, VIctory-macOS in `victory/` with its history (see Layout above). `main` = upstream `dev` `76c23fa6` + upstream draft PR #440 + this fork's FINDINGS, README note and policy exceptions. Upstream `dev` has since moved to `b7854733` (5 commits, not yet merged here).
+- **Picture.** With #440 the three skinned-mesh culling programs run and the character's body renders (BM4). Still wrong against VIctory in the same view: the shirt's colour (dark with red and blue patches, VIctory orange), the window over-bright with speckle, the interior near black, the hair blotchy (Investigation log below).
+- **Speed.** BareMetalVI 202–242 ms (4.1–4.9 fps) in the prologue cell against VIctory 318–322 ms; Metal GPU execution 80–87 ms a frame; the host lock (150–179 ms, mostly `hold_submit` and `hold_sync`) is the limit.
+- **Shared with upstream.** A technical report (setup, #440 test, full frame-time counter table for BM2/BM3/BM4, VIctory breakdown, the component-mapping and `still_null` questions) is in a secret gist on the owner's account: https://gist.github.com/ViciousSquid/f118a2f955b5e0bfa55f95e273bc6433. The maintainers asked for a list before any PR; nothing of this fork's own code is a PR candidate yet. A PR, when there is one, must come from a GitHub fork in BareMetalVI's network (this repository was created, not forked, so it cannot open PRs into BareMetalVI/BareMetalVI): fork under another name, push only that change, draft PR to `dev`.
+- **Open housekeeping.**
+  - The public ViciousSquid/VIctory-macOS fork is to be deleted now that everything is here (verified: its `main`, the findings branch and both other branches are reachable from this repository). The GitHub login lacks the `delete_repo` scope: `gh auth refresh -h github.com -s delete_repo`, then `gh repo delete ViciousSquid/VIctory-macOS --yes`, or delete it in its Settings. Waiting for the owner.
+  - To run VIctory from `victory/`, it needs its own `target/` (CrossOver Wine, D3DMetal, Wine prefix): APFS-clone it (`cp -c -R`) from the old VIctory-macOS checkout's `target/`, or run `victory/setup.sh`.
+
 ## Next tasks, in order
 
-1. **Picture parity first, measured against VIctory.** Lighting and exposure (histogram, tone map), hair, speckle. VIctory renders this scene correctly with the same shader lineage, so it is the reference for each fault. A faster wrong picture is not progress.
-2. **Host CPU under the lock.** Profile `hold_submit` and `hold_sync` with `BAREMETAL_TRACE_FRAME_TIME=1`; cut descriptor mirroring and move work out of the lock so preparation overlaps GPU execution.
-3. **GPU work.** With `BAREMETAL_PASS_TIMING` find the expensive passes (in VIctory's sweep on an M5 Air the top GPU programs were depth-only shadow mesh draws).
-4. **Port from VIctory-macOS where it is ahead,** case by case: stability fixes, shader translator fixes (shared lineage), the attended run tooling.
-5. Re-measure after every change with the A B B A method against this baseline (BM2/BM3: 202–237 ms).
+1. **Merge upstream `dev` (`b7854733`) into `main`.** Five commits, none in the shader translator (warm shader caches stay valid). Two matter for the picture: #544 ports a Metal ambient-lighting stand-in for RT-off interiors (off by default: `BAREMETAL_AMBIENT=1`, or `estimate`; no shader-cache rebuild; check the log for `native ambient pass encoded`), and #526 turns compute buffer barriers on by default (the setting upstream used in #230's black-surface runs). Expect a conflict-free merge; re-run `cargo xtask policy` and rebuild.
+2. **BM5, one attended run on the merged build:** the usual scene and recipe plus `BAREMETAL_AMBIENT=1` and `BAREMETAL_TRACE_PASSES=<dir under runs/>,0,1 BAREMETAL_TRACE_PASSES_KEY=1`. The user presses F9 once in the cell facing the window. From the trace: the G-buffer albedo target, the character's (ped) draws, the views they read with format and `:map<hex>` (non-`0x1688` component mappings; printed by `native/host.rs`), and whether any of their table entries are `:mir=none`/`stale`. Also a screenshot for the interior and the speckle after #544/#526. Trace dumps hold game content: keep them under `runs/` (git-ignored), never commit or upload them.
+3. **If the ped views carry non-identity mappings:** add an off-by-default diagnostic switch that forces `native/descriptors.rs` `swizzle()` to the identity (VIctory's behaviour), document it in `docs/switches/`, and A/B it in the same scene with screenshots. If they do not, follow the shirt draw's textures in the trace (format, BCPack/detile path, `still_null` entries, #230).
+4. **Host CPU under the lock.** Profile `hold_submit` and `hold_sync` with `BAREMETAL_TRACE_FRAME_TIME=1`; cut descriptor mirroring (about 82k mirrors a frame, about 55k `miss_uncacheable`) and move work out of the lock so preparation overlaps GPU execution.
+5. **GPU work.** With `BAREMETAL_PASS_TIMING` find the expensive passes (in VIctory's sweep on an M5 Air the top GPU programs were depth-only shadow mesh draws).
+6. **Port from VIctory-macOS where it is ahead,** case by case: picture correctness, stability fixes, shader translator fixes (shared lineage).
+7. Re-measure after every change with the A B B A method against this baseline (BM2/BM3: 202–237 ms); picture parity comes before speed.
 
 ## Safety rules on this Mac
 
