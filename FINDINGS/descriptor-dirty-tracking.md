@@ -6,13 +6,36 @@ Every figure below is marked **measured in game**, **measured in a benchmark** (
 
 ## The answer in short
 
-1. **Finding the changed descriptors is not where the time goes.** On current code the record check costs about 1 ms a frame in the benchmark that models the measured frame (0.8 ms native, 1.2 ms under Rosetta), against about 48 ms a frame the game spends in `remirror_tables`. Upstream's three host-lock passes already made the check cheap (plain loads, dense stamps, clean tables). A dirty-slot index of any shape can only remove that 1 ms, and marking costs 0.1 to 0.2 ms back. *Benchmark figures; the in-game split is the first run to do.*
+1. **Finding the changed descriptors is not where the time goes.** On current code the record check costs about 1 ms a frame in the benchmark that models the measured frame (0.8 ms native, 1.2 ms under Rosetta), against about 48 ms a frame the game spends in `remirror_tables`. Upstream's three host-lock passes already made the check cheap (plain loads, dense stamps, clean tables). A dirty-slot index of any shape can only remove that 1 ms, and marking costs 0.1 to 0.2 ms back. *Benchmark figures; run E1 has since measured 1.36 ms a frame in the game (next section).*
 2. **The time is in processing about 79,000 changed entries a frame**, and they are mostly real: the title's ring heap gets fresh records at fresh slots every frame. A bitmap does not make those fewer.
 3. **Page-level write tracking loses outright under Rosetta:** 15.5 µs a write fault, about 10 ms a frame, to replace a 1 ms check (measured in a benchmark).
 4. **Store-site instrumentation is feasible but is a correctness tool, not a speed one.** The patching machinery exists; the six sites are not recorded anywhere in this repository; a hook would cost about 0.2 to 0.8 ms a frame (estimated from the measured mark cost). Its real value is that it would see writes to entries no bound table covers, which heap-indexing shaders read and which today's check misses by design.
 5. **`miss_uncacheable` is not a cache failure.** It is the label the quick path's mirrors are counted under: 54,664 a frame against 54,512 quick mirrors (measured in game).
 6. **A correctness trap found on the way:** "skip the mark if the bit is already set" (the natural way to coalesce repeated writes) can lose a store: on arm64 with relaxed ordering it did in 3 benchmark runs of 5. The mark must be an unconditional locked instruction, placed after the store.
 7. **No dirty-tracking prototype was built**, because the evidence does not support one for speed. What was built instead is the measuring tool that was missing: `BAREMETAL_TRACE_MIRROR_COST=1`, which times the pieces of the mirror path from inside the process (a sampler may not be attached to a game run), with a test, and a benchmark that models the measured frame.
+
+## Run E1: the split measured in the game (2026-11-30, 22:57:59 to 23:01:07 UTC)
+
+`BAREMETAL_TRACE_MIRROR_COST=1`, no frame-time trace, the usual recipe, prologue cell, standing still; binary from `4a2ba34c`; log `runs/20261130-225606-igtkkK`; 768 frames, 13 trace lines; all three ambient passes encoded. Frame **215 ms** median (4.7 fps; blocks 193 to 246). A clock read cost 39 ns. Means of the 13 lines, a frame:
+
+| Piece | a frame | each | ms a frame | share |
+|---|---:|---:|---:|---:|
+| `quick_buffer` | 37,635 | 259 ns | 9.75 | 28 % |
+| `image` (a texture view decoded) | 1,841 | 3.69 µs | 6.80 | 20 % |
+| `replay` (general path from the cache) | 21,021 | 252 ns | 5.30 | 15 % |
+| `typed` (a typed buffer view decoded) | 2,229 | 1.68 µs | 3.74 | 11 % |
+| `classify` | 79,086 | 46 ns | 3.64 | 11 % |
+| `table` (per-table work) | 9,508 | 229 ns | 2.18 | 6 % |
+| **`compare` (the finding)** | 9,508 tables, 170,451 entries | 143 ns a table, 8 ns an entry | **1.36** | **4 %** |
+| `quick_nothing` | 16,201 | 59 ns | 0.95 | 3 % |
+| `clean` | 8,191 | 54 ns | 0.45 | 1 % |
+| `buffer` (a buffer the quick path left) | 156 | 2.77 µs | 0.43 | 1 % |
+| **Total** | 17,671 table checks | | **34.6** | |
+
+- **The finding is 1.36 ms a frame in the game: 4 % of the mirror path, 0.6 % of the frame.** The estimate above (1.2 to 3 ms) holds. A dirty-slot index cannot be the fix.
+- **The dearest thing is decoding:** 4,226 entries a frame (5 % of the mirrors) that miss the cache cost 11.0 ms, 32 % of the path. A texture view costs 3.7 µs, fifteen times a replay.
+- **The plain buffer views are the largest single piece** (9.75 ms) by their number, at 259 ns each.
+- The path's time rose through the window with heat (the last two lines read 39 and 42 ms), so 34.6 ms is the window's mean, not a constant. The counts agree with D1 and D2 (79k mirrored, 170k checked, 9.5k tables, 8.2k clean).
 
 ## 1. The pipeline as it is, and where it spends
 
