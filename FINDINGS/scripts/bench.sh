@@ -26,6 +26,9 @@ export BAREMETAL_AMBIENT_PASS="${BAREMETAL_AMBIENT_PASS:-34fb51b8a0312e82:r1.22}
   BAREMETAL_AMBIENT_REFLECT_PASS="${BAREMETAL_AMBIENT_REFLECT_PASS:-6fad2980c2774c90:r1.5}" \
   BAREMETAL_AMBIENT_SKY_PASS="${BAREMETAL_AMBIENT_SKY_PASS:-a7cfe758751c20aa}"
 unset BAREMETAL_PHYSICAL_TILES VICTORY_PHYSICAL_TILES
+# BENCH_NO_FRAME_TRACE=1: without BAREMETAL_TRACE_FRAME_TIME, whose timers and counters run at
+# every mirror. window.sh then gives the frame time from the frame log alone.
+[ "${BENCH_NO_FRAME_TRACE:-0}" = 1 ] && unset BAREMETAL_TRACE_FRAME_TIME
 before=$(ls -d "$ROOT"/runs/2*/ 2>/dev/null | sort | tail -1 || true)
 ( sleep 5
   log=$(ls -d "$ROOT"/runs/2*/ 2>/dev/null | sort | tail -1)
