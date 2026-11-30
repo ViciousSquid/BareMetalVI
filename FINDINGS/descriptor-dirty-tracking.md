@@ -1,0 +1,161 @@
+# Descriptor mirroring and dense dirty tracking (#537): findings
+
+**Written:** 2026-11-30, late. Branch `claude/cpu-bottleneck-descriptor-writes-20afd0` (upstream `main` `f546486a` merged in). Machine: base M5 MacBook Air, 24 GB, macOS 26.7.2.
+
+Every figure below is marked **measured in game**, **measured in a benchmark** (synthetic, no title, a fake backend unless said), or **estimated**. Nothing new was run in the game for this report: game runs are attended, and the runs that would settle the open points are listed at the end.
+
+## The answer in short
+
+1. **Finding the changed descriptors is not where the time goes.** On current code the record check costs about 1 ms a frame in the benchmark that models the measured frame (0.8 ms native, 1.2 ms under Rosetta), against about 48 ms a frame the game spends in `remirror_tables`. Upstream's three host-lock passes already made the check cheap (plain loads, dense stamps, clean tables). A dirty-slot index of any shape can only remove that 1 ms, and marking costs 0.1 to 0.2 ms back. *Benchmark figures; the in-game split is the first run to do.*
+2. **The time is in processing about 79,000 changed entries a frame**, and they are mostly real: the title's ring heap gets fresh records at fresh slots every frame. A bitmap does not make those fewer.
+3. **Page-level write tracking loses outright under Rosetta:** 15.5 µs a write fault, about 10 ms a frame, to replace a 1 ms check (measured in a benchmark).
+4. **Store-site instrumentation is feasible but is a correctness tool, not a speed one.** The patching machinery exists; the six sites are not recorded anywhere in this repository; a hook would cost about 0.2 to 0.8 ms a frame (estimated from the measured mark cost). Its real value is that it would see writes to entries no bound table covers, which heap-indexing shaders read and which today's check misses by design.
+5. **`miss_uncacheable` is not a cache failure.** It is the label the quick path's mirrors are counted under: 54,664 a frame against 54,512 quick mirrors (measured in game).
+6. **A correctness trap found on the way:** "skip the mark if the bit is already set" (the natural way to coalesce repeated writes) can lose a store: on arm64 with relaxed ordering it did in 3 benchmark runs of 5. The mark must be an unconditional locked instruction, placed after the store.
+7. **No dirty-tracking prototype was built**, because the evidence does not support one for speed. What was built instead is the measuring tool that was missing: `BAREMETAL_TRACE_MIRROR_COST=1`, which times the pieces of the mirror path from inside the process (a sampler may not be attached to a game run), with a test, and a benchmark that models the measured frame.
+
+## 1. The pipeline as it is, and where it spends
+
+**How a descriptor reaches the GPU.** When the title makes a view, the host writes a 12-byte record into the 32-byte slot: a tag, a dense index into the host's view list, and that entry's generation (`descriptor.rs`, `record`). Equal views share one index. The title then copies slots into its shader-visible heap with plain stores, which no call reports. At every draw and dispatch, when the work is encoded (`NativeHost::prep`, from `execute`), `remirror_tables` checks each bound table over `max(16, what the shaders' metadata counts)` entries: it reads each record, compares it with the entry's stamp (the record last mirrored, the pool-table generation and the resource epoch), and mirrors the ones that differ. A table already checked in the same `execute` with nothing moved is skipped as clean.
+
+**A frame in the prologue cell (measured in game, run D1 and D2 of 2026-11-30, `main` `1d71c093` and `9cdc28df`, Rosetta, frame-time trace on; medians a frame).** Today's upstream changes do not touch this path, but these are yesterday's runs, not a fresh baseline.
+
+| | a frame |
+|---|---:|
+| Frame | 229 ms |
+| `remirror_tables` (inclusive) | 47.9 ms, 8,370 calls |
+| of it the general path (`mirror` timer, which also holds about 4,000 device-announced mirrors) | 27.9 ms |
+| Tables checked / skipped as clean | 9,396 / 8,175 |
+| Entries checked | 170,131 |
+| Entries mirrored again | 79,205 |
+| why: new bytes / mappings moved / retry / epoch | 90.2 % / 8.4 % / 1.3 % / 0.1 % |
+| Quick path mirrors | 54,512 |
+| of them plain buffers / constant buffers / no view | 24,770 / 13,781 / 16,148 |
+| General path mirrors in table checks | about 25,000 (79,205 less the quick ones) |
+| of them decoded (cache misses): typed buffer / texture | 2,300 / 2,225 (2,041 cold, 2,443 stale) |
+| Neighbours, not in `remirror`: device-announced mirrors | 4.7 ms, 18,869 |
+| `follow_title_pages` | 5.0 ms, 104,041 entries visited |
+| `refresh_spans` | 2.9 ms |
+
+The issue's figures (400,000 slots looked at, 40,000 writes) are from older code and other scenes. Today the check looks at 170,000 entries a frame and mirrors 79,000.
+
+**What `miss_uncacheable` is.** `count_quick` counts every quick mirror under `Miss::Uncacheable` unless the record has a recorded miss reason; the general path counts a record that decodes to nothing the same way. So the 54,664 are: 24,770 plain buffer views and 13,781 constant buffer views, which are left out of the mirror cache on purpose ("just a pool lookup and entry words", `mirror_record`), plus 14,181 records that are not views and 1,967 cleared records. The name suggests a fault; it is the normal path. The real cache misses are the 4,500 a frame in the table above.
+
+**The split of the cost (measured in a benchmark, estimated for the game).** `world_mix_mirror_benchmark` (new, in `mirror_tests.rs`) replays the measured mix through the real `remirror_tables`: 9,400 tables, 16 entries checked, 8 fresh records each (half plain buffers, a fifth no-view bytes, the rest general-path views that repeat). The new cost trace gives its pieces:
+
+| Piece | native arm64 | under Rosetta |
+|---|---:|---:|
+| Whole frame, untraced | 7.9 ms | 17.8 ms |
+| `compare`: records read and compared (the finding) | 0.8 ms, 5 ns an entry | 1.2 ms, 8 ns an entry |
+| `classify`: changed records decoded for the quick path | 1.1 ms | 1.9 ms |
+| `table`: per-table work (span, clean-table map, borrows) | 0.9 ms | 1.8 ms |
+| `quick_buffer` | 2.6 ms, 69 ns each | 6.9 ms, 185 ns each |
+| `quick_nothing` | 0.25 ms, 18 ns | 0.5 ms, 34 ns |
+| `replay` (general path from the cache) | 2.4 ms, 103 ns | 4.5 ms, 190 ns |
+| decoding a typed view / a texture view | 0.2 / 1.1 µs | 0.4 / 1.6 µs |
+
+The trace's pieces sum to within 5 % of the untraced time. The fake backend's entry write is 40 ns of each `quick_buffer` natively, so these are not the game's costs: the game spends 48 ms where the Rosetta benchmark spends 18, the rest being the real Metal backend, cold memory, the cache misses' view creation and the frame-time trace's own counters. **Estimate:** the finding is 1.2 to 3 ms a frame in the game, 2.5 to 6 % of `remirror`, about 1 % of the frame. *Unproven until the cost trace runs in the game.*
+
+## 2. The dense structures that exist, and what they already do
+
+- **`Paged<T>`** (`descriptor/paged.rs`): a table of optional entries in pages of 256 slots, a page made when a slot in it first holds something and never freed. `get`, `slot`, `page_of`, `iter`.
+- **`Entries<T>`** (`native/entries.rs`): per-entry host state by slot index, on `Paged<T>`, with a `BTreeMap` as the reference under `BAREMETAL_DENSE_ENTRIES=0` and a cursor that finds a page once for a run of neighbours. A heap keeps about ten of these side by side: stamps (56 bytes a slot), pending retries, spans, twins, depth views, images shown, own buffers, title views, plus two bitsets for typed views.
+- **What they bought** (upstream's third pass, benchmark figures): a fresh ring mirror from 256 to about 125 ns, with the quick path and plain record loads.
+- **Can they carry dirty bits?** Not for marks made by the title. `Entries` is plain single-threaded state behind the host's lock (`RefCell`); a title thread storing a record cannot touch it. Marks from title threads need atomics and a lock-free way to find the heap, so a separate structure. `Entries` is the right home only for host-side state, which is where the remaining cost is (section 8).
+
+## 3. The candidate architectures compared
+
+**Measured in a benchmark** (`FINDINGS/bench/dirty_tracking.rs`, 2,359,296 slots, 75,200 writes a frame in 9,400 tables, 29 submissions; microseconds a frame, native / Rosetta):
+
+| | Mark only | Mark + find at each table | Mark + drain the whole heap, 29 times | An empty drain |
+|---|---:|---:|---:|---:|
+| A. Flat bitmap | 178 / 120 | 136 / 162 | 411 / 397 | 8.7 µs |
+| B. Paged bitmap (4,096 slots a page) | 119 / 122 | 140 / 166 | 431 / 463 | 9.5 µs |
+| C. Hierarchical (a summary bit a word) | 119 / 122 | as A | 162 / 181 | 0.14 µs |
+| D. Worklist with a dedup bitmap | 470 / 604 (with its drain) | not applicable | 458 / 667 | 0.005 µs |
+| Today's check, a standalone copy of its loop | | 144 / 202 | | |
+| Today's check, the real code (`compare`) | | 770 / 1,170 | | |
+
+A mark is one locked `or`: 1.6 to 2.4 ns a write alone, 1.7 ns (native) to 4.2 ns (Rosetta) with four threads marking at once. Repeated writes to one slot coalesce by themselves (the bit is already set).
+
+- **A, flat bitmap.** The cheapest answer to "which entries of this table changed": two word operations a table. 49 KB for 400,000 slots, 152 KB for the 1,245,184-slot heap a log names, 288 KB for 2.36 million.
+- **B, paged.** No gain here. The bitmap is already small, and a ring heap touches every page within a lap, so all pages get made. It only pays for a heap that is huge and mostly never written.
+- **C, hierarchical.** Worth its second level only when everything written must be found wherever it is in the heap, which is what a shader that indexes the heap needs: 2.5 times cheaper than scanning the flat bitmap at each submission, and an idle submission costs nothing.
+- **D, worklist.** The dearest mark (a shared list needs a lock or a queue per thread) and it gives write order, which nothing here needs.
+- **E, page-level tracking** (`FINDINGS/bench/page_watch.c`, measured): under Rosetta (4 KiB pages) one write fault with its `mprotect` costs 15.5 µs; a frame's records span about 640 pages, so **9.9 ms a frame**, plus 1.3 µs to re-arm at each submission. Natively 2.7 µs a fault on 16 KiB pages, but the existing watch only works under Rosetta (the lifted arm64 fault handler never calls it). A 4 KiB page holds 128 slots, so the check inside each dirty page is still needed. It costs ten times what it could save.
+- **F, store sites:** section 5.
+
+**The ceiling.** The most any of A to D can save is today's `compare` less its own cost: about 0.6 to 1.0 ms a frame in the benchmark. And not all of `compare` can go: 10 % of the mirrors come from stamps gone stale (mappings, retries), not from writes, so each table still has to be checked against the generations.
+
+## 4. Which is most promising
+
+If one is built: **C**, a flat bitmap with one summary level, per heap. Its lower level answers the per-table question as A does; its summary makes "everything written since the last `execute`" cheap. But see section 8: it is not the next thing to build for speed.
+
+## 5. The six store sites
+
+- **They are not known in this repository.** No document or log here names them; the issue cites Windows forks. `BAREMETAL_TRACE_DESCRIPTORS=sites` exists to find them (it lists the title instructions that store into heap pages), and no result of it is recorded. Its limit: it sees the first store into each page per submission only.
+- **The machinery to patch them exists.** Load-time patches by image offset, checked against the original bytes and keyed by the executable's BLAKE3 hash (`baremetal-game`, `CodePatch`); trampolines to stubs within 2 GiB (`rosetta_loops.rs`). For the arm64 recompile, the lifter emits C per instruction and already splits a 32-byte store into two 16-byte ones (`lift/vex.rs`), so a per-site call can be emitted there; patches in the mapped image are not executed on that path.
+- **Machine cost (estimated from measured parts):** a hook is a jump out and back, a subtract and shift to get the slot, a bounds check against the heap, and the locked `or`: about 3 to 10 ns a store, so 0.2 to 0.8 ms a frame for 79,000 stores. Cheap enough.
+- **What makes it safe or not:**
+  1. *Completeness.* Any writer that is not one of the patched sites (another copy loop, `memcpy`, a different build of the executable) is invisible. So the check must stay as the fallback, which means the hook saves nothing until coverage is proven. The existing page watch is the tool to prove it: run it with the sites patched and see whether any other site still faults.
+  2. *The mark goes after the store* (section 7).
+  3. The hook runs on any title thread: no lock, no allocation, and it must find the heap's bitmap through a table that the host can replace while hooks run (the watch already does this with two tables behind sequence counts).
+  4. A heap placed in title memory can be written through another mapping of the same pages; a hook that derives the slot from the address would miss that. Fallback again.
+- **Verdict:** safe to instrument only together with the existing check, and then it buys correctness (entries outside bound tables), not time.
+
+## 6. Memory and CPU overhead
+
+| | Memory | CPU a frame |
+|---|---|---|
+| Flat bitmap | 1 bit a slot: 49 KB at 400,000, 152 KB at 1.25 million | marks 0.12 to 0.18 ms; find 0.14 to 0.16 ms (measured) |
+| Hierarchical | + 1/64 | marks as flat; a whole-heap drain at each of 29 submissions 0.16 to 0.18 ms in all (measured) |
+| Worklist | bitmap + 4 bytes a queued slot (about 320 KB at 80,000) | 0.5 to 0.7 ms (measured) |
+| Page watch | none | 9.9 ms under Rosetta (measured) |
+| Store-site hooks | a few hundred bytes of stubs | 0.2 to 0.8 ms (estimated) |
+| Today's per-slot state, for scale | 56 bytes a stamp, about ten tables, in 256-slot pages | |
+
+## 7. Correctness: what any design must hold to
+
+- **Where the synchronisation points are.** Not the frame and not the recording of a list: `remirror_tables` runs when a held segment is encoded, per draw and dispatch, inside `execute`, which the submitting thread, the timer and fence waits all reach. D1 had 38 `execute` calls and 17 submissions a frame. Dirty state must be consumed there, per `execute`.
+- **Clear, then read; store, then mark.** The reader clears a slot's bit before it reads the record; the writer stores before it marks. Then a store is either read, or its mark survives for the next round. Benchmark: three writers against a reader, 29 million slot reads on each architecture, no store lost.
+- **Do not skip the mark when the bit looks set.** A writer that loads the bit, sees it set and skips the locked `or` can lose its store: its store may still be in its store buffer while the reader clears the bit and reads the old record. Measured (`dirty_tracking race`, five 1.5 s runs each, about 26 million slot reads a run): on arm64 with relaxed ordering the load-first mark lost a store in 3 runs of 5, the unconditional mark in none (140 million reads). With sequentially consistent bit loads on arm64, and under Rosetta, the load-first mark lost none in 5 runs each; x86's rules still allow the loss, so that is rarity, not safety. The unconditional mark already coalesces repeats, at 1.6 ns a write.
+- **Partly written records.** A 32-byte store is one instruction under Rosetta but two 16-byte stores in the recompile, and other copy loops may write bytes. The record is the first 12 bytes; today's check has the same exposure and reads again at the next check. A hook must mark after the last byte.
+- **Dirty bits do not replace stamps.** An entry also goes stale when the pool table or a resource changes with the record untouched (8.4 % and 1.3 % of today's mirrors). Either the stamp check stays, or those events mark the affected slots dirty.
+- **Failed and put-off mirrors** keep their retry state (`pending_mirror`); a consumed dirty bit must not be the only memory of an entry that still needs work.
+- **Heap lifetime.** A bitmap belongs to one heap object and dies with it under the host's lock; hooks running at that moment must not write freed memory (the two-table scheme above).
+- **Bindless.** Today an entry outside every bound table's checked span is not mirrored when the title plain-stores it (`native-host.md` says so), and 99.4 % of the mirrors sit under shaders that compute an index or read descriptors as data. `keep_heap_draw_sources` covers part of it by guessing which words are heap indices. Tracking only bound ranges would keep that hole; tracking every store would close it.
+- **Records that are data.** 16,000 mirrors a frame are bytes that are no view. They need no GPU entry, and already cost little (18 to 34 ns).
+
+## 8. Recommendation
+
+1. **Do not build dirty tracking for speed.** Measured ceiling: about 1 ms a frame, under 1 % of the frame, and only once every writer is known.
+2. **Run the cost trace in the game** (ready, section 9) before choosing the fix. It ranks the real pieces: quick buffers, cache replays, the 4,500 decodes a frame, per-table work.
+3. **Where dense structures should pay, in the order the evidence so far suggests** (none built yet; the trace decides):
+   - *The stale decodes and mapping re-mirrors.* Any pool-table change makes every stamp and every cached snapshot stale: 6,662 re-mirrors and 2,443 re-decodes a frame, the decodes being the dearest mirrors there are. The pool table already keeps a log of changed ranges (`PoolTable::changed_since`); a stamp that is checked against the ranges that changed, not the global generation, would keep most of them. This borders on buddybot89's #613 (same table, other lines), so it needs a word with them first.
+   - *A view-indexed mirror cache.* The record already carries a dense view index, yet the cache is a hash map keyed by the 12 bytes, and plain buffers skip it. A table indexed by view index, validated by generation, makes a replay an index and a copy.
+   - *One packed state record a slot* in place of ten side tables, so a mirror touches one cache line of host state.
+4. **Keep store-site tracking as a correctness project** for heap-indexing shaders: a hierarchical bitmap drained at each `execute`, hooks at the proven sites, today's check kept as the fallback. First step: one `=sites` run to learn how many sites there are.
+
+## 9. What was built, and the runs to do
+
+**Built (on this branch, not yet a PR):**
+
+- `BAREMETAL_TRACE_MIRROR_COST=1` (`native/mirror_cost.rs`, off by default, in the switch registry and `docs/native-host.md`): times one table check in 16 and logs a `descriptor mirror cost` line a 64 frames: `compare`, `classify`, `table`, `clean`, and each mirror by kind. Test: `the_cost_trace_counts_each_mirror_by_its_kind`. The built game binary carries it.
+- `world_mix_mirror_benchmark` (ignored test): the measured frame's mix through the real `remirror_tables`.
+- `FINDINGS/bench/dirty_tracking.rs` and `page_watch.c`: the structure and page-fault benchmarks.
+- `window.sh` prints the cost line's figures.
+
+**Checks:** `baremetal-gpu` lib 897 passed, 0 failed, one test at a time (the documented way; `BAREMETAL_AMBIENT=0`); `baremetal-core` and `xtask` tests pass; `cargo xtask policy` ok; Windows clippy (`-D warnings`) and `tools/macos/clippy-macos.sh` clean; rustfmt clean on the new file. Run in parallel instead, `own_buffer_backing_memory_waits_for_in_flight_work_and_idle_heap_flush` fails now and then (once in five runs here) on a process-wide counter that other tests move; it was not seen in three parallel runs without the new test, so the new test shifts the timing, but it makes no own-buffer wrap itself.
+
+**Runs to do (each attended, a 3-minute window in the cell):**
+
+| Run | Command | What it settles |
+|---|---|---|
+| E1 | `BENCH_NO_FRAME_TRACE=1 BAREMETAL_TRACE_MIRROR_COST=1 FINDINGS/scripts/bench.sh E1` | The in-game split: how much is finding, how much each kind of mirror |
+| E2 | `FINDINGS/scripts/bench.sh E2` | A fresh baseline of the counters on current code |
+| E3 | `BENCH_NO_FRAME_TRACE=1 FINDINGS/scripts/bench.sh E3` | The frame time with no trace, beside E1, for the trace's own cost |
+| E4 | `BENCH_NO_FRAME_TRACE=1 BAREMETAL_TRACE_DESCRIPTORS=sites FINDINGS/scripts/bench.sh E4` | The store sites: how many, and whether six carry the writes |
+
+The cost line appears with the first frame log, a few seconds after launch (`tables=0` until the world draws), so the first seconds of E1 show whether it fires.
+
+**Not measured, and why:** unique dirty slots, duplicate writes and store-site interceptions a frame need the hooks or E4; time in `mirror_quick` and `mirror_record` in the game needs E1 (the benchmark figures above use a fake backend); the effect of any fix on frame time needs a prototype and paired runs.

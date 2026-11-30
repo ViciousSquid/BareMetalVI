@@ -52,10 +52,13 @@ STAGES = re.compile(r"by shader stages \([^)]*\): (.*?); by heap")
 STAGE = re.compile(r"([a-z][a-z ]*?) (\d+)/(\d+)/(\d+)/(\d+)(?:, |$)")
 FRAMELOG = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?)Z .*native draws so far frame=(\d+) ")
 WHY = re.compile(r"([a-z][a-z ]*?) (\d+)(?:, |$)")
+COST = re.compile(r"descriptor mirror cost: .*?: (.*)$")
+COST_PIECE = re.compile(r"(\w+)=([0-9.]+)x([0-9.]+)ns=([0-9.]+)ms")
+COST_FIELD = re.compile(r"(?:^| )(tables|total|clock_ns|compared|compare_entry_ns)=([0-9.]+)")
 
 
 def window(path):
-    on, vic, bm, fresh, giveups, trace, blocks = False, [], [], 0, 0, [], []
+    on, vic, bm, fresh, giveups, trace, blocks, cost = False, [], [], 0, 0, [], [], []
     with open(path, errors="replace") as f:
         for line in f:
             line = ANSI.sub("", line)
@@ -75,6 +78,10 @@ def window(path):
                 from datetime import datetime
                 blocks.append((datetime.fromisoformat(m.group(1)).timestamp(), int(m.group(2))))
                 continue
+            m = COST.search(line)
+            if m:
+                cost.append(m.group(1))
+                continue
             m = REMIRROR.search(line)
             if m:
                 by = STAGES.search(line)
@@ -87,7 +94,7 @@ def window(path):
             if m:
                 t, _fps, ms, prep, gpu, back, draws = m.groups()
                 vic.append((t, float(ms), float(prep), float(gpu), float(back), int(draws)))
-    return vic, bm, fresh, giveups, trace, blocks
+    return vic, bm, fresh, giveups, trace, blocks, cost
 
 
 def med(rows, key):
@@ -96,7 +103,7 @@ def med(rows, key):
 
 
 for path in sys.argv[1:]:
-    vic, bm, fresh, giveups, trace, blocks = window(path)
+    vic, bm, fresh, giveups, trace, blocks, cost = window(path)
     # Frame time from the frame log alone: each pair of neighbouring lines is one block.
     per = [1000 * (t1 - t0) / (f1 - f0) for (t0, f0), (t1, f1) in zip(blocks, blocks[1:]) if f1 > f0]
     if per:
@@ -105,6 +112,30 @@ for path in sys.argv[1:]:
             f"{path.rsplit('/', 1)[-1]} frame log: {len(per)} blocks of 64 frames, {blocks[-1][1] - blocks[0][1]} frames  "
             f"frame {st.median(per):.0f} ms median of blocks ({1000 / st.median(per):.1f} fps; "
             f"range {min(per):.0f}-{max(per):.0f}), {whole:.0f} ms mean"
+        )
+    if cost:
+        # BAREMETAL_TRACE_MIRROR_COST: each line is already a frame's figures over 64 frames;
+        # the mean of the lines, and a piece's time as its milliseconds over its count.
+        pieces, fields = {}, {}
+        for line in cost:
+            for kind, n, _ns, ms in COST_PIECE.findall(line):
+                row = pieces.setdefault(kind, [0.0, 0.0])
+                row[0] += float(n)
+                row[1] += float(ms)
+            for key, v in COST_FIELD.findall(line):
+                fields[key] = fields.get(key, 0.0) + float(v)
+        n = len(cost)
+        print(
+            f"{path.rsplit('/', 1)[-1]} mirror cost ({n} lines, one table check in 16 timed), a frame: "
+            f"tables {fields.get('tables', 0) / n:.0f}  total {fields.get('total', 0) / n:.1f} ms  "
+            f"compared {fields.get('compared', 0) / n:.0f} entries  clock {fields.get('clock_ns', 0) / n:.0f} ns a read"
+        )
+        print(
+            "  pieces a frame x mean ns = ms: "
+            + ", ".join(
+                f"{kind} {c / n:.0f} x {1e6 * ms / c if c else 0:.0f} = {ms / n:.2f}"
+                for kind, (c, ms) in sorted(pieces.items(), key=lambda kv: -kv[1][1])
+            )
         )
     name = path.rsplit("/", 1)[-1]
     if bm:
