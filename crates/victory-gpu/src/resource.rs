@@ -224,7 +224,7 @@ fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
         return None;
     }
     Some(AllocationInfo {
-        size: bytes.checked_next_multiple_of(KIB_64)?,
+        size: bytes.checked_next_multiple_of(alignment)?,
         alignment,
     })
 }
@@ -409,6 +409,20 @@ pub(crate) struct PlacedFootprint {
     pub(crate) height: u32,
     pub(crate) depth: u32,
     pub(crate) row_pitch: u32,
+}
+
+#[cfg(windows)]
+impl From<PlacedFootprint> for crate::backend::TextureFootprint {
+    fn from(fp: PlacedFootprint) -> Self {
+        Self {
+            offset: fp.offset,
+            format: fp.format,
+            width: fp.width,
+            height: fp.height,
+            depth: fp.depth,
+            row_pitch: fp.row_pitch,
+        }
+    }
 }
 
 impl PlacedFootprint {
@@ -615,17 +629,54 @@ pub(crate) extern "system" fn allocation_info(
     out
 }
 
-/// The newer description: the plain one, then a sampler feedback mip
-/// region (width, height, depth).
+/// The newer description: the plain one's fields, then a sampler feedback
+/// mip region (width, height, depth). As a C structure the region follows
+/// the flags at once, in the 4 bytes the plain description ends with as
+/// padding: 64 bytes, as the host's `D3D12_RESOURCE_DESC1`, not the 72 of
+/// a plain description with the region after it. An array of them is read
+/// at that stride.
 #[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct ResourceDesc1 {
-    desc: ResourceDesc,
+    dimension: u32,
+    alignment: u64,
+    width: u64,
+    height: u32,
+    depth_or_array_size: u16,
+    mip_levels: u16,
+    format: u32,
+    sample_count: u32,
+    sample_quality: u32,
+    layout: u32,
+    flags: u32,
     mip_region: [u32; 3],
 }
-const _: () = assert!(size_of::<ResourceDesc1>() == 72);
+const _: () = assert!(size_of::<ResourceDesc1>() == 64);
+const _: () = assert!(std::mem::offset_of!(ResourceDesc1, flags) == 48);
+const _: () = assert!(std::mem::offset_of!(ResourceDesc1, mip_region) == 52);
+
+impl ResourceDesc1 {
+    /// The plain description it starts with.
+    fn plain(&self) -> ResourceDesc {
+        ResourceDesc {
+            dimension: self.dimension,
+            alignment: self.alignment,
+            width: self.width,
+            height: self.height,
+            depth_or_array_size: self.depth_or_array_size,
+            mip_levels: self.mip_levels,
+            format: self.format,
+            sample_count: self.sample_count,
+            sample_quality: self.sample_quality,
+            layout: self.layout,
+            flags: self.flags,
+        }
+    }
+}
 
 /// Where one resource goes in [`allocation_info2`]'s placement.
 #[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct AllocationInfo1 {
     offset: u64,
     alignment: u64,
@@ -648,7 +699,8 @@ pub(crate) extern "system" fn allocation_info2(
         // SAFETY: the title passes `count` descriptions.
         unsafe { std::slice::from_raw_parts(descs, count as usize) }
     };
-    let total = place(descs.iter().map(|d| &d.desc), |i, info| {
+    let plain: Vec<ResourceDesc> = descs.iter().map(ResourceDesc1::plain).collect();
+    let total = place(plain.iter(), |i, info| {
         if !each.is_null() {
             // SAFETY: the title passes room for `count` entries.
             unsafe { each.add(i).write(info) };
@@ -667,7 +719,7 @@ fn place<'a>(
 ) -> AllocationInfo {
     let mut total = AllocationInfo {
         size: 0,
-        alignment: KIB_64,
+        alignment: 0,
     };
     for (i, desc) in descs.enumerate() {
         let Some(one) = footprint(desc) else {
@@ -697,6 +749,9 @@ fn place<'a>(
         );
         total.size = offset + one.size;
         total.alignment = total.alignment.max(one.alignment);
+    }
+    if total.alignment == 0 {
+        total.alignment = KIB_64;
     }
     total
 }
@@ -893,13 +948,27 @@ struct Resource {
     heap_flags: u32,
     backing: Backing,
     /// Textures also live on the host GPU (decision 0007), made on first use
-    /// ([`Resource::host`]); buffers do not yet. `None`: not made (yet, or
-    /// given up by [`evict`]); `Some(None)`: the host refused it.
+    /// ([`Resource::host`]); buffers do not yet.
     #[cfg(windows)]
-    host: std::sync::Mutex<Option<Option<std::sync::Arc<HostTexture>>>>,
+    host: std::sync::Mutex<HostTextureState>,
     /// The creation's initial state and clear value, for the host texture.
     #[cfg(windows)]
     made_with: (u32, Option<[u32; 5]>),
+}
+
+#[cfg(windows)]
+enum HostTextureState {
+    Unmade,
+    RetryAt(u64),
+    Retrying,
+    Unavailable,
+    Ready(std::sync::Arc<HostTexture>),
+}
+
+#[cfg(windows)]
+enum HostTextureFailure {
+    OutOfMemory,
+    Unavailable,
 }
 
 /// A title texture's host copy and the state it is in. The title's barriers
@@ -933,6 +1002,10 @@ pub(crate) struct HostTexture {
     /// A heap slot views it for unordered access (`VICTORY_EVICT_HEAP_UAV`):
     /// written by the GPU once shaders write through heaps.
     heap_writable: std::sync::atomic::AtomicBool,
+    /// Eviction gave it up ([`give_up`]): its title textures make a new one
+    /// when next asked. Copies of it kept elsewhere (the heaps' cached walk,
+    /// `crate::bindless`) ask for the new one then.
+    given_up: std::sync::atomic::AtomicBool,
     /// Its uploads from title memory (`crate::texture`), made on first use.
     pub(crate) staging: std::sync::Mutex<Option<std::sync::Arc<crate::texture::Staging>>>,
     /// A depth texture's writable twin (`crate::twin`), made with its first
@@ -959,6 +1032,10 @@ pub(crate) struct HostTexture {
     /// Host submissions handed to the queue when it was made
     /// (`crate::host::submissions_begun`): see [`HostTexture::fresh`].
     made_in: u64,
+    /// Monotonic counter bumped whenever any list transitions this host
+    /// texture, changes its twin routing, attaches a twin, or adds a writable
+    /// alias at its address (per-texture invalidation for `VICTORY_TABLE_MEMO`).
+    transition_gen: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(windows)]
@@ -985,6 +1062,7 @@ impl HostTexture {
             host_written: false.into(),
             gpu_written: false.into(),
             heap_writable: false.into(),
+            given_up: false.into(),
             staging: std::sync::Mutex::new(None),
             twin: std::sync::OnceLock::new(),
             flags: desc.Flags.0 as u32,
@@ -995,7 +1073,20 @@ impl HostTexture {
             placement: None,
             last: [crate::queue::presented().into(), now_ms().into()],
             made_in: crate::host::submissions_begun(),
+            transition_gen: 0.into(),
         }
+    }
+
+    /// Current per-texture transition generation.
+    pub(crate) fn transition_gen(&self) -> u64 {
+        self.transition_gen
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Bumps the per-texture transition generation.
+    pub(crate) fn bump_transition_gen(&self) {
+        self.transition_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether a submission handed to the queue before it was made may
@@ -1015,6 +1106,12 @@ impl HostTexture {
     /// `state` without the bits its flags forbid (`crate::host::legal_state`).
     pub(crate) fn legal_state(&self, state: u32) -> u32 {
         crate::host::legal_for(self.flags, state)
+    }
+
+    /// Whether eviction gave it up (its title textures have another now,
+    /// or none until asked again).
+    pub(crate) fn is_given_up(&self) -> bool {
+        self.given_up.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The title used it now: a list of the title's names it, or a shader
@@ -1267,7 +1364,7 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     if this.is_null() {
         return None;
     }
-    resource(this).host.lock().unwrap_or_else(|e| e.into_inner()).clone().flatten()
+    made(resource(this))
 }
 
 /// A title texture's host copy, shared, for a list to hold.
@@ -1289,6 +1386,13 @@ pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
     }
     let d = &resource(this).desc;
     (d.dimension == TEXTURE_2D && d.sample_count <= 1).then_some((d.width, d.height, d.format))
+}
+
+/// Whether this title resource was allocated for display.
+#[cfg(windows)]
+pub(crate) fn allows_display(this: This) -> bool {
+    use windows::Win32::Graphics::Direct3D12::D3D12_HEAP_FLAG_ALLOW_DISPLAY;
+    !this.is_null() && resource(this).heap_flags & D3D12_HEAP_FLAG_ALLOW_DISPLAY.0 as u32 != 0
 }
 
 /// Console tiling layout, title CPU address, and byte size of a single-plane
@@ -1484,8 +1588,8 @@ fn shared_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
-) -> Option<std::sync::Arc<HostTexture>> {
-    let d = host_desc(desc)?;
+) -> Result<std::sync::Arc<HostTexture>, HostTextureFailure> {
+    let d = host_desc(desc).ok_or(HostTextureFailure::Unavailable)?;
     let title_format = pc_format(desc.format);
     let key = memory_key(address, desc);
     let mut map = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
@@ -1503,7 +1607,7 @@ fn shared_texture(
             let info = unsafe { host.device.GetResourceAllocationInfo(0, &[t.texture.GetDesc()]) };
             SAVED.fetch_add(info.SizeInBytes, std::sync::atomic::Ordering::Relaxed);
         }
-        return live;
+        return Ok(t.clone());
     }
     // Host textures are made on first use, in any order: the new one takes
     // the uses of every title texture of the memory, so none replaces it.
@@ -1515,6 +1619,13 @@ fn shared_texture(
                 && (!PACKED_16.contains(&title_format) || pc_format(r.desc.format) == title_format)
             {
                 d.flags |= host_desc(&r.desc).map_or(0, |h| h.flags & USES);
+            }
+        }
+        if d.flags & USES != 0 {
+            for r in at.get(&address).into_iter().flatten().map(|&r| resource(r as This)) {
+                if let Some(copy) = made(r) {
+                    copy.bump_transition_gen();
+                }
             }
         }
     }
@@ -1542,7 +1653,7 @@ fn shared_texture(
         }
         map.insert(k, std::sync::Arc::downgrade(&t));
     }
-    Some(t)
+    Ok(t)
 }
 
 /// Whether host texture `t` takes a title texture of host description
@@ -1569,8 +1680,7 @@ fn takes(t: &HostTexture, d: &ResourceDesc, title_format: u32) -> bool {
 #[cfg(windows)]
 fn current(this: This) -> bool {
     let r = resource(this);
-    let made = r.host.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let (Some(Some(h)), Some(k)) = (made, memory_key(r.data() as u64, &r.desc)) else {
+    let (Some(h), Some(k)) = (made(r), memory_key(r.data() as u64, &r.desc)) else {
         return true;
     };
     let map = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
@@ -1579,15 +1689,33 @@ fn current(this: This) -> bool {
         .is_none_or(|live| std::sync::Arc::ptr_eq(&live, &h))
 }
 
+#[cfg(all(windows, test))]
+thread_local! {
+    static TEST_HOST_TEXTURE_ERROR: std::cell::Cell<Option<HRESULT>> = const { std::cell::Cell::new(None) };
+    static TEST_HOST_TEXTURE_ATTEMPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static TEST_HOST_TEXTURE_CLOCK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static TEST_HOST_TEXTURE_DURING_CREATE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// A host texture of host description `d` in GPU memory, castable to
 /// [`castable`]'s formats (colour textures, through the enhanced-barrier
 /// creation; it starts in the common state) where the host takes that.
 #[cfg(windows)]
-fn make_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Option<HostTexture> {
+fn make_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Result<HostTexture, HostTextureFailure> {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
     use windows::core::Interface;
-    let host = crate::host::host()?;
+    let host = crate::host::host().ok_or(HostTextureFailure::Unavailable)?;
+    #[cfg(test)]
+    let forced_error = {
+        TEST_HOST_TEXTURE_ATTEMPTS.set(TEST_HOST_TEXTURE_ATTEMPTS.get() + 1);
+        if let Some(check) = TEST_HOST_TEXTURE_DURING_CREATE.take() {
+            check();
+        }
+        TEST_HOST_TEXTURE_ERROR.take()
+    };
+    #[cfg(not(test))]
+    let forced_error: Option<HRESULT> = None;
     // The clear value names the format too: format, then color or depth
     // and stencil (5 words).
     let clear_value = (!clear.is_null()).then(|| {
@@ -1618,7 +1746,8 @@ fn make_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Option<Ho
     // SAFETY: the description has the host layout (checked size).
     let plain = unsafe { std::ptr::from_ref(d).cast::<D3D12_RESOURCE_DESC>().read_unaligned() };
     let mut placement = None;
-    if clear_value.is_none()
+    if forced_error.is_none()
+        && clear_value.is_none()
         && crate::placement::fits(&host.device, &plain)
         && let Some((heap, p)) = crate::placement::place(&host.device, &plain)
     {
@@ -1657,7 +1786,8 @@ fn make_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Option<Ho
             }
         }
     }
-    if texture.is_none()
+    if forced_error.is_none()
+        && texture.is_none()
         && !castable_formats.is_empty()
         && let Ok(device) = host.device.cast::<ID3D12Device10>()
     {
@@ -1692,21 +1822,31 @@ fn make_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Option<Ho
         castable_formats.clear();
         // SAFETY: the description has the host layout (checked size, same
         // fields); the out pointer is ours.
-        let made = unsafe {
-            host.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                std::ptr::from_ref(d).cast(),
-                D3D12_RESOURCE_STATES(initial as i32),
-                clear_value,
-                &mut texture,
-            )
+        let made = if let Some(hr) = forced_error {
+            Err(windows::core::Error::from_hresult(windows::core::HRESULT(hr)))
+        } else {
+            // SAFETY: as above.
+            unsafe {
+                host.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    std::ptr::from_ref(d).cast(),
+                    D3D12_RESOURCE_STATES(initial as i32),
+                    clear_value,
+                    &mut texture,
+                )
+            }
         };
         if let Err(e) = made {
             tracing::warn!(error = %e, desc = ?d, "no host texture");
+            return Err(if e.code().0 == E_OUTOFMEMORY {
+                HostTextureFailure::OutOfMemory
+            } else {
+                HostTextureFailure::Unavailable
+            });
         }
     }
-    let texture = texture?;
+    let texture = texture.ok_or(HostTextureFailure::Unavailable)?;
     crate::host::name(&texture, || {
         // Its address, for the lifetime notes (`life`) of a freed one.
         format!("texture {}x{} f{} flags {:#x} @{:#x}", d.width, d.height, d.format, d.flags, texture.as_raw() as usize)
@@ -1714,7 +1854,7 @@ fn make_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Option<Ho
     let initial = crate::host::legal_state(&texture, initial);
     let mut t = HostTexture::new(texture, initial, castable_formats);
     t.placement = placement;
-    Some(t)
+    Ok(t)
 }
 
 /// A plain description plus the sampler feedback region (none).
@@ -1775,16 +1915,53 @@ impl Resource {
     /// textures made on first use").
     #[cfg(windows)]
     fn host(&self) -> Option<std::sync::Arc<HostTexture>> {
-        if let Some(made) = self.host.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-            return made;
-        }
+        let retry = {
+            let mut host = self.host.lock().unwrap_or_else(|e| e.into_inner());
+            match &*host {
+                HostTextureState::Ready(texture) => return Some(texture.clone()),
+                HostTextureState::Unavailable | HostTextureState::Retrying => return None,
+                HostTextureState::RetryAt(at) => {
+                    if host_texture_clock() < *at {
+                        return None;
+                    }
+                    *host = HostTextureState::Retrying;
+                    true
+                }
+                HostTextureState::Unmade => false,
+            }
+        };
         // Made without the lock held (`shared_texture` takes the memory
         // maps, which `evict` holds while it takes this lock).
         let (state, clear) = self.made_with;
         let clear = clear.as_ref().map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast());
         let made = shared_texture(self.data() as u64, &self.desc, state, clear);
         // A texture made meanwhile by another thread is the memory's too.
-        self.host.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(made).clone()
+        let mut host = self.host.lock().unwrap_or_else(|e| e.into_inner());
+        if let HostTextureState::Ready(texture) = &*host {
+            return Some(texture.clone());
+        }
+        // An older first attempt may finish while a retry is claiming the
+        // same resource. Let its success stand, but keep the retry's claim
+        // if the older attempt failed.
+        let owns_attempt = matches!(
+            (&*host, retry),
+            (HostTextureState::Unmade, false) | (HostTextureState::Retrying, true)
+        );
+        match made {
+            Ok(texture) => {
+                *host = HostTextureState::Ready(texture.clone());
+                Some(texture)
+            }
+            Err(HostTextureFailure::OutOfMemory) if owns_attempt => {
+                *host = HostTextureState::RetryAt(host_texture_clock().saturating_add(HOST_TEXTURE_RETRY_MS));
+                None
+            }
+            Err(HostTextureFailure::Unavailable) if owns_attempt => {
+                *host = HostTextureState::Unavailable;
+                None
+            }
+            Err(_) => None,
+        }
     }
 
     fn data(&self) -> *mut u8 {
@@ -1821,7 +1998,23 @@ fn resource<'a>(this: This) -> &'a Resource {
 /// A title texture's host texture if it is made.
 #[cfg(windows)]
 fn made(r: &Resource) -> Option<std::sync::Arc<HostTexture>> {
-    r.host.lock().unwrap_or_else(|e| e.into_inner()).clone().flatten()
+    match &*r.host.lock().unwrap_or_else(|e| e.into_inner()) {
+        HostTextureState::Ready(texture) => Some(texture.clone()),
+        _ => None,
+    }
+}
+
+/// Allow time for other host resources to retire without requiring a new present.
+#[cfg(windows)]
+const HOST_TEXTURE_RETRY_MS: u64 = 250;
+
+#[cfg(windows)]
+fn host_texture_clock() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = TEST_HOST_TEXTURE_CLOCK.get() {
+        return now;
+    }
+    now_ms()
 }
 
 /// Milliseconds since the first call: host textures' and host copies' use
@@ -1921,7 +2114,9 @@ pub(crate) fn evict_due() -> bool {
 /// that the title has not used for [`IDLE_MS`], and past [`BUDGET_HIGH`] of
 /// the card's budget the least recently used ones until [`BUDGET_LOW`].
 /// Host copies of title memory nothing asked for in as long go too
-/// ([`crate::shadow::release_stale`]).
+/// ([`crate::shadow::release_stale`]). Unified memory pressure first frees
+/// empty placed heaps, then any pressure left after texture eviction also
+/// releases idle host copies of title memory outside the card's budget.
 #[cfg(windows)]
 pub(crate) fn evict_unused() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1937,15 +2132,111 @@ pub(crate) fn evict_unused() {
         if used > BUDGET_HIGH * budget { ((used - BUDGET_LOW * budget) * 1e6) as u64 } else { 0 }
     });
     let ram = ram_over();
-    evict(frame, now_ms(), over.max(ram));
+    let mut part = EvictClock(std::time::Instant::now());
+    // Free heaps already count as unused in the GPU budget above.
+    let ram_left = remaining_pressure(ram, crate::placement::trim_empty(ram));
+    part.lap(EvictPart::Budget);
+    // Read through the heap since the last pass: used (a slot's read mark is
+    // reported as new only once, so its first read alone stamped it; run
+    // evict1 gave up and made again hundreds of textures a frame).
+    let read = crate::descriptor::read_textures(&crate::shadow::reads_since());
+    part.lap(EvictPart::ReadMarks);
+    let candidates = candidates();
+    part.lap(EvictPart::Candidates);
+    let pressure = over.max(ram_left);
+    let (_, texture_bytes) = evict_among(&candidates, &read, frame, now_ms(), pressure);
+    drop(candidates);
+    part.lap(EvictPart::GiveUp);
     empty_sparse_heap(frame);
-    // Host copies of title memory take the same memory and textures give
-    // back only part of it: the idle ones go too.
-    crate::shadow::release_idle(frame, ram);
+    part.lap(EvictPart::SparseHeap);
+    // Host copies of title memory live in system memory. On unified memory
+    // they also share the card's pool without counting in its usage, so the
+    // card's pressure left after the textures went is theirs too. Elsewhere
+    // only system memory pressure asks them to go, as before #754.
+    let copy_pressure = if unified() { remaining_pressure(pressure, texture_bytes) } else { ram_left };
+    crate::shadow::release_idle(frame, copy_pressure);
+    part.lap(EvictPart::IdleCopies);
     crate::shadow::release_stale(frame);
+    part.lap(EvictPart::StaleCopies);
     if over > 0 || ram > 0 {
         crate::texback::trim_idle();
+        crate::host::trim_idle_clamp_group_buffers();
     }
+    part.lap(EvictPart::Trim);
+}
+
+#[cfg(windows)]
+fn remaining_pressure(pressure: u64, texture_bytes: u64) -> u64 {
+    pressure.saturating_sub(texture_bytes)
+}
+
+#[cfg(windows)]
+/// The parts of [`evict_unused`] (and the unordered views made again after
+/// it), for the frame report's evicting line: which one the phase's time
+/// is.
+#[derive(Clone, Copy)]
+pub(crate) enum EvictPart {
+    /// The card's budget and the computer's free memory asked.
+    Budget,
+    /// The heap's read marks: which host textures shaders read.
+    ReadMarks,
+    /// The host textures that may be given up, gathered.
+    Candidates,
+    /// Those to give up chosen and given up.
+    GiveUp,
+    /// A sparse heap of textures emptied (every 30 frames).
+    SparseHeap,
+    /// Idle host copies of title memory released.
+    IdleCopies,
+    /// Stale host copies released.
+    StaleCopies,
+    /// Texture readbacks trimmed (past a budget).
+    Trim,
+    /// Unordered views left null made again (`descriptor::remake_unordered`).
+    Remake,
+}
+
+#[cfg(windows)]
+const EVICT_NAMES: [&str; 9] = [
+    "budget asked",
+    "read marks",
+    "candidates",
+    "given up",
+    "sparse heap",
+    "idle copies",
+    "stale copies",
+    "readbacks trimmed",
+    "unordered views made again",
+];
+
+#[cfg(windows)]
+/// [`EVICT_NAMES`]' nanoseconds since the last frame report.
+static EVICT_PARTS: [std::sync::atomic::AtomicU64; EVICT_NAMES.len()] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; EVICT_NAMES.len()];
+
+#[cfg(windows)]
+/// Adds each part's time to [`EVICT_PARTS`] as the next one starts.
+pub(crate) struct EvictClock(pub(crate) std::time::Instant);
+
+#[cfg(windows)]
+impl EvictClock {
+    pub(crate) fn lap(&mut self, part: EvictPart) {
+        let now = std::time::Instant::now();
+        EVICT_PARTS[part as usize].fetch_add((now - self.0).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        self.0 = now;
+    }
+}
+
+#[cfg(windows)]
+/// The frame report's evicting line: each part's milliseconds per frame.
+pub(crate) fn log_evicting(frames: f64) {
+    let ns = EVICT_PARTS.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed));
+    if ns.iter().all(|&n| n == 0) {
+        return;
+    }
+    let parts: Vec<String> =
+        EVICT_NAMES.iter().zip(ns).map(|(name, n)| format!("{name} {:.1}", n as f64 / 1e6 / frames)).collect();
+    tracing::info!("host evicting per frame by part, ms: {}", parts.join(", "));
 }
 
 /// Presented frames between two [`empty_sparse_heap`] passes.
@@ -2009,11 +2300,30 @@ const RAM_LOW: f64 = 0.10;
 #[cfg(windows)]
 const RAM_FREE: f64 = 0.15;
 
+#[cfg(all(windows, test))]
+thread_local! {
+    static TEST_RAM_OVER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Applies a synthetic pressure reading through the ordinary eviction pass.
+#[cfg(all(windows, test))]
+pub(crate) fn evict_with_ram_pressure_for_test(bytes: u64) {
+    TEST_RAM_OVER.with(|force| {
+        assert!(force.replace(Some(bytes)).is_none());
+        evict_unused();
+        force.set(None);
+    });
+}
+
 /// The bytes [`evict_unused`] gives up for the computer's free memory
 /// ([`RAM_LOW`]) or the macOS kernel's memory pressure
 /// ([`pressure_excess`]): none unless the card's memory is unified.
 #[cfg(windows)]
 fn ram_over() -> u64 {
+    #[cfg(test)]
+    if let Some(bytes) = TEST_RAM_OVER.with(std::cell::Cell::get) {
+        return bytes;
+    }
     if !unified() {
         return 0;
     }
@@ -2207,21 +2517,11 @@ fn budget_setting(value: Option<&str>) -> Option<f64> {
 #[cfg(windows)]
 pub(crate) type Owned = (std::sync::Arc<HostTexture>, Vec<usize>);
 
-/// Gives up the host textures fed from title memory that the title has
-/// not used for [`IDLE_MS`] and [`IDLE_FRAMES`] at (`frame`, `now` ms),
-/// then least recently used ones until `over` bytes are gone
-/// ([`give_up`]). Returns how many and their bytes.
-#[cfg(windows)]
-fn evict(frame: u64, now: u64, over: u64) -> (u64, u64) {
-    // Read through the heap since the last pass: used (a slot's read mark is
-    // reported as new only once, so its first read alone stamped it; run
-    // evict1 gave up and made again hundreds of textures a frame).
-    let read = crate::descriptor::read_textures(&crate::shadow::reads_since());
-    evict_among(&candidates(), &read, frame, now, over)
-}
-
-/// [`evict`] among `candidates`, with `read` (raw pointers) the host
-/// textures shaders read through the heap since the last pass.
+/// Gives up, among `candidates`, the host textures the title has not used
+/// for [`IDLE_MS`] and [`IDLE_FRAMES`] at (`frame`, `now` ms), then least
+/// recently used ones until `over` bytes are gone ([`give_up`]), with
+/// `read` (raw pointers) the host textures shaders read through the heap
+/// since the last pass. Returns how many and their bytes.
 #[cfg(windows)]
 pub(crate) fn evict_among(
     candidates: &[Owned],
@@ -2282,6 +2582,10 @@ fn choose(uses: &[(u64, u64, u64)], frame: u64, now: u64, over: u64) -> Vec<usiz
     gone
 }
 
+/// Times eviction gave host textures up ([`give_up`]).
+#[cfg(windows)]
+pub(crate) static GIVE_UPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Gives up host textures `gone` at `frame`: first every heap slot viewing
 /// one gets a null view (made again when a draw or a shader reads it), then
 /// the title textures let go of it. Lists recorded before hold it until
@@ -2307,11 +2611,19 @@ fn give_up(gone: &[Owned], frame: u64) -> (u64, u64) {
     let given = given.get_or_insert_with(Default::default);
     given.retain(|_, &mut f| frame.saturating_sub(f) <= SOON_FRAMES);
     let bytes = gone.iter().map(|(t, _)| t.bytes).sum();
+    // Before any of them can go: what the heaps' cached walk keeps of them
+    // (their trackers' bits, which a tracker made later may take) is looked
+    // at again (`crate::bindless`). Marked given up first: a walk that sees
+    // the count move sees them given up, and forgets what it kept of them.
+    for (t, _) in gone {
+        t.given_up.store(true, std::sync::atomic::Ordering::Release);
+    }
+    GIVE_UPS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     for (t, owners) in gone {
         for &r in owners.iter().filter(|r| live.contains(r)) {
             let mut h = resource(r as This).host.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(&*h, Some(Some(x)) if std::sync::Arc::ptr_eq(x, t)) {
-                *h = None;
+            if matches!(&*h, HostTextureState::Ready(x) if std::sync::Arc::ptr_eq(x, t)) {
+                *h = HostTextureState::Unmade;
             }
         }
         if let Some(k) = t.key {
@@ -2359,7 +2671,7 @@ fn hand_out_resource(
         heap_flags,
         backing,
         #[cfg(windows)]
-        host: std::sync::Mutex::new(None),
+        host: std::sync::Mutex::new(HostTextureState::Unmade),
         // The clear value names the format too: format, then color or
         // depth and stencil (5 words), kept for when the texture is made.
         #[cfg(windows)]
@@ -2380,7 +2692,15 @@ fn hand_out_resource(
         let size = texture_layout(&desc).map_or(0, |t| t.size as usize);
         crate::texback::replaced(data_at, size);
         let mut map = TEXTURES_AT.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(data_at as u64).or_default().push(at);
+        let siblings = map.entry(data_at as u64).or_default();
+        if desc.flags & 0x7 != 0 {
+            for &other in siblings.iter() {
+                if let Some(copy) = made(self::resource(other as This)) {
+                    copy.bump_transition_gen();
+                }
+            }
+        }
+        siblings.push(at);
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
@@ -3147,6 +3467,9 @@ pub(crate) fn test_texture_2d(width: u32, height: u32, format: u32, flags: u32) 
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    mod placed_oom;
+
     use super::*;
     #[cfg(windows)]
     use crate::backend::HostGpu;
@@ -3423,6 +3746,13 @@ mod tests {
             ram_excess(0, 8 * gb, marks),
             (0.15 * (8 * gb) as f64) as u64
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn released_textures_cover_pressure_before_idle_copies() {
+        assert_eq!(remaining_pressure(1_000, 400), 600);
+        assert_eq!(remaining_pressure(400, 1_000), 0);
     }
 
     /// The macOS kernel's warning gives up a slice of the computer's memory
@@ -3757,6 +4087,143 @@ mod tests {
         );
         allocation_info(&mut info, std::ptr::null(), 0, 1, &texture(1, 1, 999, 1));
         assert_eq!(info.size, u64::MAX);
+
+        // Standalone 4 KiB console textures must preserve their 4 KiB alignment
+        // through `allocation_info` / `allocation_info2`, rather than clamping up
+        // to 64 KiB; empty queries still default to 64 KiB.
+        let bc7_desc = texture(512, 512, 98, 10);
+        allocation_info(&mut info, std::ptr::null(), 0, 1, &bc7_desc);
+        assert_eq!(
+            info,
+            AllocationInfo {
+                size: 0x56000,
+                alignment: 0x1000,
+            }
+        );
+        let mut each = std::array::from_fn::<_, 2, _>(|_| AllocationInfo1 {
+            offset: 0,
+            alignment: 0,
+            size: 0,
+        });
+        let two_bc7 = [
+            ResourceDesc1 {
+                dimension: bc7_desc.dimension,
+                alignment: bc7_desc.alignment,
+                width: bc7_desc.width,
+                height: bc7_desc.height,
+                depth_or_array_size: bc7_desc.depth_or_array_size,
+                mip_levels: bc7_desc.mip_levels,
+                format: bc7_desc.format,
+                sample_count: bc7_desc.sample_count,
+                sample_quality: bc7_desc.sample_quality,
+                layout: bc7_desc.layout,
+                flags: bc7_desc.flags,
+                mip_region: [0; 3],
+            },
+            ResourceDesc1 {
+                dimension: bc7_desc.dimension,
+                alignment: bc7_desc.alignment,
+                width: bc7_desc.width,
+                height: bc7_desc.height,
+                depth_or_array_size: bc7_desc.depth_or_array_size,
+                mip_levels: bc7_desc.mip_levels,
+                format: bc7_desc.format,
+                sample_count: bc7_desc.sample_count,
+                sample_quality: bc7_desc.sample_quality,
+                layout: bc7_desc.layout,
+                flags: bc7_desc.flags,
+                mip_region: [0; 3],
+            },
+        ];
+        allocation_info2(
+            &mut info,
+            std::ptr::null(),
+            0,
+            2,
+            two_bc7.as_ptr(),
+            each.as_mut_ptr(),
+        );
+        assert_eq!(
+            info,
+            AllocationInfo {
+                size: 2 * 0x56000,
+                alignment: 0x1000,
+            }
+        );
+        assert_eq!(each[0].alignment, 0x1000);
+        assert_eq!(each[1].offset, 0x56000);
+
+        // Fallback path (`footprint` without `texture_layout`) rounds `size`
+        // up to `alignment`, not unconditionally to 64 KiB.
+        let aligned_buf = ResourceDesc {
+            alignment: MIB_4,
+            ..buffer(100)
+        };
+        allocation_info(&mut info, std::ptr::null(), 0, 1, &aligned_buf);
+        assert_eq!(
+            info,
+            AllocationInfo {
+                size: MIB_4,
+                alignment: MIB_4,
+            }
+        );
+    }
+
+    /// The newer description has the host's C layout: the mip region right
+    /// after the flags, 64 bytes in all, so an array of them is read at the
+    /// stride the caller wrote it with.
+    #[cfg(windows)]
+    #[test]
+    fn newer_descriptions_have_the_host_layout() {
+        use std::mem::offset_of;
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1;
+        assert_eq!(size_of::<ResourceDesc1>(), size_of::<D3D12_RESOURCE_DESC1>());
+        assert_eq!(
+            offset_of!(ResourceDesc1, flags),
+            offset_of!(D3D12_RESOURCE_DESC1, Flags)
+        );
+        assert_eq!(
+            offset_of!(ResourceDesc1, mip_region),
+            offset_of!(D3D12_RESOURCE_DESC1, SamplerFeedbackMipRegion)
+        );
+    }
+
+    /// Two newer descriptions, laid out one after another as a C array:
+    /// both are read whole, and placed as the plain ones are.
+    #[test]
+    fn newer_descriptions_place_as_the_plain_ones() {
+        let newer = |d: ResourceDesc| ResourceDesc1 {
+            dimension: d.dimension,
+            alignment: d.alignment,
+            width: d.width,
+            height: d.height,
+            depth_or_array_size: d.depth_or_array_size,
+            mip_levels: d.mip_levels,
+            format: d.format,
+            sample_count: d.sample_count,
+            sample_quality: d.sample_quality,
+            layout: d.layout,
+            flags: d.flags,
+            mip_region: [0; 3],
+        };
+        let plain = [buffer(100), texture(256, 256, 28, 0)];
+        let descs = plain.map(newer);
+        let no_info = AllocationInfo {
+            size: 0,
+            alignment: 0,
+        };
+        let (mut want, mut got) = (no_info, no_info);
+        allocation_info(&mut want, std::ptr::null(), 0, 2, plain.as_ptr());
+        let mut each = [AllocationInfo1 {
+            offset: 0,
+            alignment: 0,
+            size: 0,
+        }; 2];
+        allocation_info2(&mut got, std::ptr::null(), 0, 2, descs.as_ptr(), each.as_mut_ptr());
+        assert_eq!(got, want);
+        assert_eq!(each[0].offset, 0);
+        assert_eq!(each[1].offset, KIB_64);
+        assert_eq!(each[1].size, footprint(&plain[1]).unwrap().size);
     }
 
     #[test]

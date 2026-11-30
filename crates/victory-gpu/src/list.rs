@@ -532,10 +532,7 @@ fn leave(to: Option<std::sync::Arc<crate::host::HostList>>, uploads: Vec<Upload>
     // SAFETY: only dropped, with the host list, after it has run.
     unsafe impl Send for Kept {}
     if let Some(held) = to {
-        let kept = Kept(uploads, state);
-        held.defer_after(move || {
-            let _ = &kept;
-        });
+        held.defer_keep(Kept(uploads, state));
     }
 }
 
@@ -807,7 +804,7 @@ const UAV_BARRIER: Barrier = Barrier {
 /// are the PC bits (the console's compression hints are higher); common
 /// (none) is not counted, as it may stand for a write the title promoted
 /// from.
-#[cfg(any(all(windows, feature = "diagnostics"), test))]
+#[cfg(any(windows, test))]
 fn read_only_transition(b: &Barrier) -> bool {
     // Vertex and constant buffer, index buffer, depth read, non-pixel and
     // pixel shader resource, indirect argument, copy source, resolve
@@ -820,6 +817,27 @@ fn read_only_transition(b: &Barrier) -> bool {
         state != 0 && state & !READ_ONLY == 0
     };
     b.kind == 0 && read_only((b.second >> 32) as u32) && read_only(b.last as u32)
+}
+
+#[cfg(any(windows, test))]
+fn buffer_barrier_skippable(b: &Barrier) -> bool {
+    const BEGIN_ONLY: u32 = 1;
+    read_only_transition(b) || (b.kind == 0 && (b.flags & BEGIN_ONLY) != 0)
+}
+
+#[cfg(any(windows, test))]
+fn should_emit_buffer_uav(any_buffer: bool, any_non_skippable: bool, skip_enabled: bool) -> bool {
+    if skip_enabled {
+        any_non_skippable
+    } else {
+        any_buffer
+    }
+}
+
+#[cfg(windows)]
+fn barrier_skip_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_BARRIER_SKIP"))
 }
 
 /// Returns the console's barrier "actions" (none).
@@ -837,29 +855,38 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .filter_map(|b| host_barrier(list, b))
             .collect();
         // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
+        // a barrier on one waits for every shader write before it, unless
+        // every buffer barrier in the call is a read-only or split BEGIN_ONLY
+        // transition.
         let on_buffer = |b: &Barrier| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         };
-        let buffer_barrier = barriers.iter().any(on_buffer);
+        let any_buffer = barriers.iter().any(on_buffer);
+        let has_non_skippable = barriers
+            .iter()
+            .any(|b| on_buffer(b) && !buffer_barrier_skippable(b));
+        let buffer_needs_uav =
+            should_emit_buffer_uav(any_buffer, has_non_skippable, barrier_skip_enabled());
         let global_uav = barriers.iter().any(|b| b.kind == 2 && b.first.is_null());
-        if buffer_barrier {
+        if buffer_needs_uav {
             host.push(UAV_BARRIER);
-            #[cfg(feature = "diagnostics")]
-            {
-                use crate::copystat::{C, add};
-                let (buffers, read_only) = barriers
-                    .iter()
-                    .filter(|b| on_buffer(b))
-                    .fold((0, 0), |(n, r), b| {
-                        (n + 1, r + u64::from(read_only_transition(b)))
-                    });
-                add(C::BufferBarriers, buffers);
-                add(C::BufferReadOnly, read_only);
-                add(C::BufferUav, 1);
-                add(C::BufferUavSkippable, u64::from(buffers == read_only));
-            }
         }
+        #[cfg(feature = "diagnostics")]
+        if any_buffer {
+            use crate::copystat::{C, add};
+            let (buffers, read_only) = barriers
+                .iter()
+                .filter(|b| on_buffer(b))
+                .fold((0, 0), |(n, r), b| {
+                    (n + 1, r + u64::from(read_only_transition(b)))
+                });
+            add(C::BufferBarriers, buffers);
+            add(C::BufferReadOnly, read_only);
+            add(C::BufferUav, u64::from(buffer_needs_uav));
+            add(C::BufferUavSkippable, u64::from(!has_non_skippable));
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = (any_buffer, has_non_skippable);
         if !host.is_empty() {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
@@ -874,7 +901,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             // SAFETY: an open list and live resources.
             unsafe { list.list.ResourceBarrier(host) };
         }
-        if buffer_barrier || global_uav {
+        if buffer_needs_uav || global_uav {
             list.sync_widened();
         }
     }
@@ -884,12 +911,29 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 /// Moves a title texture's host copy to `state` in the list, if needed.
 #[cfg(windows)]
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
-    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
+    use crate::backend::{HostTextures, TextureState};
     if let Some((texture, before)) = list.transition(resource, state) {
         let state = crate::host::legal_state(&texture, state);
-        let barrier = crate::host::transition(&texture, State(before as i32), State(state as i32));
-        // SAFETY: an open list and a live texture.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        list.texture_barrier(&texture, TextureState(before), TextureState(state));
+    }
+}
+
+#[cfg(windows)]
+fn host_copy_location<R>(
+    resource: &R,
+    kind: u32,
+    footprint: crate::resource::PlacedFootprint,
+) -> crate::backend::TextureCopyLocation<'_, R> {
+    if kind == 1 {
+        crate::backend::TextureCopyLocation::PlacedFootprint {
+            resource,
+            footprint: footprint.into(),
+        }
+    } else {
+        crate::backend::TextureCopyLocation::Subresource {
+            resource,
+            index: footprint.offset as u32,
+        }
     }
 }
 
@@ -897,6 +941,23 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
 const COPY_DEST: u32 = 0x400;
 #[cfg(windows)]
 const COPY_SOURCE: u32 = 0x800;
+
+/// Closes the current host segment before a CPU copy whose source can
+/// change when that segment lands.
+#[cfg(windows)]
+fn split_before_cpu_copy(this: This, current: &crate::host::HostList) -> &crate::host::HostList {
+    let Some(next) = next_segment(this) else {
+        // Submitting the original segment would let the CPU copy overtake it.
+        crate::host::fail(format_args!("could not split host command list before a title copy"));
+    };
+    // SAFETY: this is a live title list passed to one of its methods.
+    let list = unsafe { &*this.cast::<List>() };
+    let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.flush_hdr_probe(current);
+    current.close();
+    state.cut(next);
+    next
+}
 
 /// `len` bytes at `offset` of a title buffer, if they are inside it.
 #[cfg(windows)]
@@ -911,7 +972,28 @@ fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
     Some(unsafe { data.add(offset as usize) })
 }
 
-/// Buffer to buffer: both are host memory, copied at submission.
+/// Records a deferred CPU copy at the start of a segment if an earlier
+/// command needs to finish first. The queue submits the earlier segment
+/// before preparing this copy, even when both were recorded on one list.
+#[cfg(windows)]
+fn record_title_copy(this: This, dst: *mut u8, src: *const u8, len: usize, overlapping: bool) {
+    if len == 0 {
+        return;
+    }
+    let Some(current) = host_list(this) else { return };
+    let into = if current.needs_completion_before_title_copy() {
+        split_before_cpu_copy(this, current)
+    } else {
+        current
+    };
+    if overlapping {
+        into.defer_move(dst, src, len);
+    } else {
+        into.defer_copy(dst, src, len);
+    }
+}
+
+/// Buffer to buffer: both are title memory, copied at submission.
 extern "system" fn copy_buffer_region(
     this: This,
     dst: This,
@@ -921,11 +1003,10 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     #[cfg(windows)]
-    if let Some(list) = host_list(this)
-        && let Some(to) = buffer_range(dst, dst_offset, len)
+    if let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
     {
-        list.defer_copy(to, from, len as usize);
+        record_title_copy(this, to, from, len as usize, false);
     }
     #[cfg(not(windows))]
     let _ = (this, dst, dst_offset, src, src_offset, len);
@@ -949,13 +1030,12 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             crate::texture::host_writes(list, dst);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
-            // SAFETY: an open list and live textures.
-            unsafe { list.list.CopyResource(&to, &from) };
+            crate::backend::HostTextures::copy_texture_resource(list, &to, &from);
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
         ) {
-            list.defer_copy(to, from, a.min(b) as usize);
+            record_title_copy(this, to, from, a.min(b) as usize, false);
         }
     }
     #[cfg(not(windows))]
@@ -990,11 +1070,10 @@ extern "system" fn copy_texture_region(
 ) {
     #[cfg(windows)]
     {
-        use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
-        use windows::core::Interface;
+        use crate::backend::{HostTextures, TextureBox};
         const FOOTPRINT: u32 = 1;
         // SAFETY: the title passes both locations (null is tolerated).
-        let (Some(list), Some(&dst), Some(&src)) =
+        let (Some(mut list), Some(&dst), Some(&src)) =
             (host_list(this), unsafe { dst.as_ref() }, unsafe {
                 src.as_ref()
             })
@@ -1007,31 +1086,34 @@ extern "system" fn copy_texture_region(
             }
             return;
         };
-        let mut from = src;
-        let _upload; // keeps the source alive while this call records it
+        let mut src_footprint = src.footprint;
         #[cfg(feature = "diagnostics")]
         let mut read = None;
-        if src.kind == FOOTPRINT {
+        let src_resource = if src.kind == FOOTPRINT {
             let Some(bytes) = src.footprint.bytes() else {
                 return;
             };
             let Some(data) = buffer_range(src.resource, src.footprint.offset, bytes) else {
                 return;
             };
+            // The CPU fills staging. An earlier readback's title bytes
+            // do not exist until that segment lands.
+            if list.has_footprint_readback() {
+                list = split_before_cpu_copy(this, list);
+            }
             let Some((buffer, at, staging)) = list.upload(bytes) else {
                 return;
             };
             // The list owns this mapped D3D12 upload buffer. Wine can report
             // its address as MEM_FREE, so use the host-upload path.
             list.defer_fill(staging, data, bytes as usize);
-            from.resource = buffer.as_raw().cast_const().cast();
-            from.footprint.offset = at;
+            src_footprint.offset = at;
             #[cfg(feature = "diagnostics")]
             {
                 // SAFETY: a live buffer.
                 read = Some((unsafe { buffer.GetGPUVirtualAddress() } + at, bytes));
             }
-            _upload = buffer;
+            buffer
         } else {
             let Some(texture) = crate::resource::host_resource(src.resource) else {
                 return;
@@ -1040,20 +1122,28 @@ extern "system" fn copy_texture_region(
                 crate::texture::upload(list, src.resource, &texture);
             }
             ensure_state(list, src.resource, COPY_SOURCE);
-            from.resource = texture.as_raw().cast_const().cast();
-        }
+            texture
+        };
         ensure_state(list, dst.resource, COPY_DEST);
         crate::texture::host_writes(list, dst.resource);
-        let mut to_location = dst;
-        to_location.resource = to.as_raw().cast_const().cast();
-        let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
+        let to_location = host_copy_location(&to, dst.kind, dst.footprint);
+        let from_location = host_copy_location(&src_resource, src.kind, src_footprint);
+        // SAFETY: if non-null, `source_box` points to the caller's `[u32; 6]` box.
+        let copy_box = unsafe { source_box.as_ref() }.map(|b| TextureBox {
+            left: b[0],
+            top: b[1],
+            front: b[2],
+            right: b[3],
+            bottom: b[4],
+            back: b[5],
+        });
         #[cfg(feature = "diagnostics")]
         {
             let text = || {
-                // SAFETY: a live texture; the box is the title's or null.
-                let (d, b) = unsafe { (to.GetDesc(), host_box.map(|b| *b)) };
+                // SAFETY: a live texture.
+                let d = unsafe { to.GetDesc() };
                 format!(
-                    "copy to {:?} {}x{} f{} sub/kind {} at {x},{y},{z} from {:?} kind {} footprint {:?} box {b:?}",
+                    "copy to {:?} {}x{} f{} sub/kind {} at {x},{y},{z} from {:?} kind {} footprint {:?} box {copy_box:?}",
                     dst.resource,
                     d.Width,
                     d.Height,
@@ -1069,20 +1159,7 @@ extern "system" fn copy_texture_region(
                 None => list.note_op(text),
             }
         }
-        const _: () =
-            assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
-        // SAFETY: an open list; both locations in the host's layout, naming
-        // live resources; the box is the title's (same layout).
-        unsafe {
-            list.list.CopyTextureRegion(
-                (&raw const to_location).cast(),
-                x,
-                y,
-                z,
-                (&raw const from).cast(),
-                host_box,
-            )
-        };
+        list.copy_texture_region(&to_location, x, y, z, &from_location, copy_box.as_ref());
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
@@ -1122,10 +1199,10 @@ static READ_BACK_PAIRS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex
 /// after its fence).
 #[cfg(windows)]
 pub(crate) fn read_back(list: &crate::host::HostList, dst: &CopyLocation, at: [u32; 3], src: &CopyLocation, source_box: *const [u32; 6]) {
+    use crate::backend::{HostTextures, TextureBox, TextureCopyLocation};
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_BOX, D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
     };
-    use windows::core::Interface;
     macro_rules! refused {
         ($why:literal) => {{
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1168,10 +1245,21 @@ pub(crate) fn read_back(list: &crate::host::HostList, dst: &CopyLocation, at: [u
         crate::texture::upload(list, src.resource, &texture);
     }
     ensure_state(list, src.resource, COPY_SOURCE);
-    let (mut to, mut from) = (*dst, *src);
-    to.resource = buffer.as_raw().cast_const().cast();
-    to.footprint.offset = 0;
-    from.resource = texture.as_raw().cast_const().cast();
+    let mut to_footprint = dst.footprint;
+    to_footprint.offset = 0;
+    let to = TextureCopyLocation::PlacedFootprint {
+        resource: &buffer,
+        footprint: to_footprint.into(),
+    };
+    let from = host_copy_location(&texture, src.kind, src.footprint);
+    let copy_box = b.map(|b| TextureBox {
+        left: b.left,
+        top: b.top,
+        front: b.front,
+        right: b.right,
+        bottom: b.bottom,
+        back: b.back,
+    });
     #[cfg(feature = "diagnostics")]
     {
         let text = || {
@@ -1197,20 +1285,9 @@ pub(crate) fn read_back(list: &crate::host::HostList, dst: &CopyLocation, at: [u
         }
         list.note_op(text);
     }
-    // SAFETY: an open list; both locations in the host's layout, naming live
-    // resources; the region lies in the footprint (checked).
-    unsafe {
-        list.list.CopyTextureRegion(
-            (&raw const to).cast(),
-            at[0],
-            at[1],
-            at[2],
-            (&raw const from).cast(),
-            b.map(std::ptr::from_ref),
-        )
-    };
+    list.copy_texture_region(&to, at[0], at[1], at[2], &from, copy_box.as_ref());
     let (data, title) = (data as usize, title as usize);
-    list.defer_after(move || {
+    list.defer_footprint_readback(move || {
         for &(at, n) in &rows {
             let (at, n) = (at as usize, n as usize);
             let _writing = crate::watch::writing(title + at, n);
@@ -1302,6 +1379,28 @@ pub(crate) struct Rect {
     bottom: i32,
 }
 
+/// A clear the host never did, counted by why: 0 colour clear with no host
+/// list, 1 no view recorded at its handle, 2 no host texture, 3 to 5 the same
+/// for depth clears. The first of each kind is logged with its handle, then
+/// every 4096th.
+#[cfg(windows)]
+fn clear_lost(why: usize, handle: u64, resource: This) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LOST: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    const WHY: [&str; 3] = ["no host list", "no view at the handle", "no host texture"];
+    let n = LOST[why].fetch_add(1, Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(4096) {
+        tracing::warn!(
+            depth = why >= 3,
+            why = WHY[why % 3],
+            lost = n,
+            handle = format_args!("{handle:#x}"),
+            resource = ?resource,
+            "a clear the host never did"
+        );
+    }
+}
+
 extern "system" fn clear_rtv(
     this: This,
     handle: u64,
@@ -1311,24 +1410,23 @@ extern "system" fn clear_rtv(
 ) {
     #[cfg(windows)]
     {
-        let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
-        else {
-            return;
+        let Some(list) = host_list(this) else {
+            return clear_lost(0, handle, std::ptr::null());
+        };
+        let Some(record) = crate::descriptor::rtv_record(handle) else {
+            return clear_lost(1, handle, std::ptr::null());
         };
         let (Some(texture), Some(host)) = (
             crate::resource::host_resource(record.resource),
             crate::host::host(),
         ) else {
-            return;
+            return clear_lost(2, handle, record.resource);
         };
         // SAFETY: the title passes four floats (null is tolerated).
         let Some(color) = (unsafe { color.as_ref() }) else {
             return;
         };
-        let rects = (count > 0 && !rects.is_null()).then(|| {
-            // SAFETY: the title passes `count` rectangles, laid out as the host's.
-            unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
-        });
+        let rects = clear_rects(count, rects);
         const RENDER_TARGET: u32 = 0x4;
         let rtv = host.rtv(&texture, record.desc().as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
@@ -1341,11 +1439,28 @@ extern "system" fn clear_rtv(
                     State(RENDER_TARGET as i32),
                 )]);
             }
-            list.list.ClearRenderTargetView(rtv, color, rects);
         }
+        crate::backend::HostRenderTargets::clear_render_target_view(list, &rtv, *color, &rects);
     }
     #[cfg(not(windows))]
     let _ = (this, handle, color, count, rects);
+}
+
+#[cfg(windows)]
+fn clear_rects(count: u32, rects: *const Rect) -> Vec<crate::backend::ClearRect> {
+    if count == 0 || rects.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: the title passes `count` `Rect`s with `{ left, top, right, bottom }`.
+    let raw = unsafe { std::slice::from_raw_parts(rects, count as usize) };
+    raw.iter()
+        .map(|r| crate::backend::ClearRect {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        })
+        .collect()
 }
 
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;
@@ -1361,40 +1476,36 @@ extern "system" fn clear_dsv(
 ) {
     #[cfg(windows)]
     {
-        use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
-        let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
-        else {
-            return;
+        let Some(list) = host_list(this) else {
+            return clear_lost(3, handle, std::ptr::null());
+        };
+        let Some(record) = crate::descriptor::dsv_record(handle) else {
+            return clear_lost(4, handle, std::ptr::null());
         };
         let (Some(texture), Some(host)) = (
             crate::resource::host_resource(record.resource),
             crate::host::host(),
         ) else {
-            return;
+            return clear_lost(5, handle, record.resource);
         };
-        let rects = (count > 0 && !rects.is_null()).then(|| {
-            // SAFETY: the title passes `count` rectangles, laid out as the host's.
-            unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
-        });
+        let rects = clear_rects(count, rects);
         const DEPTH_WRITE: u32 = 0x10;
         // Without rectangles a clear of every plane needs none of the older
         // contents (`crate::twin`: a newer twin need not be copied in).
-        if rects.is_none() {
+        if rects.is_empty() {
             crate::twin::overwriting(flags, || ensure_state(list, record.resource, DEPTH_WRITE));
         } else {
             ensure_state(list, record.resource, DEPTH_WRITE);
         }
         let dsv = host.dsv(&texture, record.depth_desc().as_ref());
-        // SAFETY: an open list, a fresh view of a live texture.
-        unsafe {
-            list.list.ClearDepthStencilView(
-                dsv,
-                D3D12_CLEAR_FLAGS(flags as i32 & 3),
-                depth,
-                stencil,
-                rects,
-            )
-        };
+        crate::backend::HostRenderTargets::clear_depth_stencil_view(
+            list,
+            &dsv,
+            flags & 3,
+            depth,
+            stencil,
+            &rects,
+        );
     }
     #[cfg(not(windows))]
     let _ = (this, handle, flags, depth, stencil, count, rects);
@@ -1406,15 +1517,8 @@ extern "system" fn clear_dsv(
 /// `memmove` when both ranges are committed.
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     #[cfg(windows)]
-    if let Some(list) = host_list(this)
-        && dst != 0
-        && src != 0
-    {
-        if src.abs_diff(dst) >= len {
-            list.defer_copy(dst as *mut u8, src as *const u8, len as usize);
-        } else {
-            list.defer_move(dst as *mut u8, src as *const u8, len as usize);
-        }
+    if dst != 0 && src != 0 {
+        record_title_copy(this, dst as *mut u8, src as *const u8, len as usize, src.abs_diff(dst) < len);
     }
     #[cfg(not(windows))]
     let _ = (this, dst, src, len);
@@ -1527,20 +1631,17 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
 /// `E_NOTIMPL` as a pointer).
 extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
     let align = usize::try_from(alignment).unwrap_or(0).max(16);
-    let Some(len) = usize::try_from(size)
-        .ok()
-        .and_then(|s| s.checked_add(align))
-    else {
+    let Ok(size) = usize::try_from(size) else {
         return std::ptr::null_mut();
     };
     if this.is_null() || !align.is_power_of_two() {
         return std::ptr::null_mut();
     }
-    let Some(block) = Upload::new(len) else {
+    let Some(block) = Upload::new(size, align) else {
         return std::ptr::null_mut();
     };
     let start = block.start();
-    // SAFETY: the offset is below `align`, so `size` bytes fit after it.
+    // SAFETY: the base is already aligned or the block includes alignment padding.
     let at = unsafe { start.add(start.align_offset(align)) };
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
@@ -1564,11 +1665,29 @@ struct Upload {
 
 impl Upload {
     #[cfg(windows)]
-    fn new(len: usize) -> Option<Upload> {
-        use windows_sys::Win32::System::Memory::{
-            MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE,
-            MemExtendedParameterAddressRequirements, PAGE_READWRITE, VirtualAlloc2,
+    fn new(size: usize, align: usize) -> Option<Upload> {
+        use windows_sys::Win32::System::{
+            Memory::{
+                MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE,
+                MemExtendedParameterAddressRequirements, PAGE_READWRITE, VirtualAlloc2,
+            },
+            SystemInformation::{GetSystemInfo, SYSTEM_INFO},
         };
+        static PAGES: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+        let &(page, granularity) = PAGES.get_or_init(|| {
+            let mut info = SYSTEM_INFO::default();
+            // SAFETY: writable system information structure.
+            unsafe { GetSystemInfo(&mut info) };
+            (info.dwPageSize as usize, info.dwAllocationGranularity as usize)
+        });
+        // With Alignment = 0, VirtualAlloc2 aligns its base to the system
+        // allocation granularity. Keep padding only for greater alignments.
+        let len = if align <= granularity {
+            size.max(1)
+        } else {
+            size.checked_add(align)?
+        };
+        let span = len.checked_next_multiple_of(page)?;
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
         let mut requirements = MEM_ADDRESS_REQUIREMENTS {
             LowestStartingAddress: (1usize << 32) as *mut _,
@@ -1585,7 +1704,7 @@ impl Upload {
             VirtualAlloc2(
                 std::ptr::null_mut(),
                 std::ptr::null(),
-                len,
+                span,
                 MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
                 PAGE_READWRITE,
                 &mut parameter,
@@ -1602,7 +1721,8 @@ impl Upload {
     }
 
     #[cfg(not(windows))]
-    fn new(len: usize) -> Option<Upload> {
+    fn new(size: usize, align: usize) -> Option<Upload> {
+        let len = size.checked_add(align)?;
         Some(Upload {
             block: vec![0; len],
         })
@@ -1921,6 +2041,33 @@ extern "system" fn draw(_: This) {
     count_draw();
 }
 
+/// The byte range read by the supported single-argument host signatures.
+/// Padded records are allowed, but each record must contain its argument.
+fn indirect_record_bytes(args: &[[u32; 4]], stride: u32, max: u32) -> Option<u64> {
+    let [[kind, ..]] = args else {
+        return None;
+    };
+    let minimum = match *kind {
+        0 => 16, // draw
+        1 => 20, // indexed draw
+        2 | 10 | 105 => 12, // dispatch, mesh, single-pass dispatch
+        _ => return None,
+    };
+    (max != 0 && stride >= minimum && stride.is_multiple_of(4))
+        .then(|| u64::from(stride) * u64::from(max))
+}
+
+/// Validate against the resource named by the call, not just a shadow
+/// window which may also cover neighboring or overlapping allocations.
+fn indirect_buffer_address(base: u64, width: u64, offset: u64, bytes: u64) -> Option<u64> {
+    if bytes == 0 || !offset.is_multiple_of(4) || offset.checked_add(bytes)? > width {
+        return None;
+    }
+    let address = base.checked_add(offset)?;
+    address.checked_add(bytes)?;
+    Some(address)
+}
+
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
 /// offset)`. Grand Theft Auto VI's signatures (title+0x2479466, 2026-11-24)
 /// hold one argument each: draw (stride 16), indexed draw (20), dispatch
@@ -1940,11 +2087,18 @@ extern "system" fn execute_indirect(
     count_offset: u64,
 ) {
     count_draw();
+    if max == 0 {
+        return;
+    }
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
-    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    let address = indirect_record_bytes(args, stride, max).and_then(|bytes| {
+        crate::resource::buffer_bytes(arguments)
+            .and_then(|(p, width)| indirect_buffer_address(p as u64, width, offset, bytes))
+    });
+    let counter = crate::resource::buffer_bytes(count)
+        .and_then(|(p, width)| indirect_buffer_address(p as u64, width, count_offset, 4));
     let mut ran = false;
     #[cfg(windows)]
     if let ([[kind, ..]], Some(address)) = (args, address)
@@ -1976,7 +2130,7 @@ extern "system" fn execute_indirect(
     } else {
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::pipeline::note_why(format!(
-            "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
+            "indirect signature {args:?}: argument range valid {}, count range valid {}",
             address.is_some(),
             count.is_null() || counter.is_some()
         ));
@@ -2023,39 +2177,164 @@ pub(crate) fn take_counts() -> (u64, u64) {
 }
 
 
+#[cfg(windows)]
+fn barrier_groups_scoped_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::switch::value_is_on(std::env::var_os("VICTORY_BARRIER_GROUPS_SCOPED").as_deref())
+    })
+}
+
+/// D3D12 `D3D12_BARRIER_ACCESS` read-only + `NO_ACCESS` bits (excludes `COMMON=0`
+/// and all write bits).
+const ENHANCED_READ_ONLY: u32 =
+    0x1 | 0x2 | 0x4 | 0x20 | 0x40 | 0x400 | 0x1000 | 0x4000 | 0x1_0000 | 0x4_0000 | 0x8000_0000;
+
+fn enhanced_access_read_only(access: u32) -> bool {
+    access != 0 && (access & !ENHANCED_READ_ONLY) == 0
+}
+
+fn enhanced_header_noop(
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+) -> bool {
+    sync_before == 0
+        || sync_after == 0
+        || (enhanced_access_read_only(access_before) && enhanced_access_read_only(access_after))
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct GroupAction {
+    needed: bool,
+    has_texture: bool,
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+}
+
+/// Inspects `D3D12_BARRIER_GROUP` headers (`[kind, num, ptr_lo, ptr_hi]`) to
+/// skip pure no-op / read-only buffer/global groups and accumulate exact sync
+/// and access masks when scoped enhanced barriers are enabled.
+///
+/// # Safety
+/// Every non-null `ptr` in `groups` must point to `num` valid barrier structs
+/// (`16` bytes for `GLOBAL`, `40` bytes for `BUFFER`).
+unsafe fn classify_barrier_groups(groups: &[[u32; 4]]) -> GroupAction {
+    let mut action = GroupAction::default();
+    for &[kind, num, ptr_lo, ptr_hi] in groups {
+        if num == 0 {
+            continue;
+        }
+        let ptr = (u64::from(ptr_lo) | (u64::from(ptr_hi) << 32)) as *const u8;
+        if ptr.is_null() {
+            continue;
+        }
+        match kind {
+            0 | 2 => {
+                let stride = if kind == 0 { 16usize } else { 40usize };
+                for i in 0..num as usize {
+                    // SAFETY: caller guarantees `num` entries of `stride` bytes at `ptr`.
+                    let [sb, sa, ab, aa] =
+                        unsafe { ptr.add(i * stride).cast::<[u32; 4]>().read_unaligned() };
+                    if !enhanced_header_noop(sb, sa, ab, aa) {
+                        action.needed = true;
+                        action.sync_before |= sb;
+                        action.sync_after |= sa;
+                        action.access_before |= ab;
+                        action.access_after |= aa;
+                    }
+                }
+            }
+            _ => {
+                action.needed = true;
+                action.has_texture = true;
+            }
+        }
+    }
+    action
+}
+
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
 /// global barriers with layouts instead of states. Every host use of a
 /// title texture (clears, copies) moves its host copy to the state it needs
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     #[cfg(windows)]
     if count > 0
         && let Some(list) = host_list(this)
     {
-        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-        // Which kinds of barriers (0 global, 1 texture, 2 buffer) and how many.
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_BARRIER_ACCESS, D3D12_BARRIER_SYNC, D3D12_RESOURCE_BARRIER,
+        };
+        if groups.is_null() {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::GroupCalls, 1);
+            // SAFETY: the same layout; no resource named.
+            let barrier =
+                unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+            // SAFETY: an open list.
+            unsafe { list.list.ResourceBarrier(&[barrier]) };
+            list.sync_widened();
+            return;
+        }
+        // SAFETY: the title passes `count` groups of 16 bytes: kind, count, pointer.
+        let group_slice =
+            unsafe { std::slice::from_raw_parts(groups.cast::<[u32; 4]>(), count as usize) };
         #[cfg(feature = "diagnostics")]
-        if !_groups.is_null() {
-            // SAFETY: the title passes `count` groups of 16 bytes: kind, count, pointer.
-            let groups = unsafe { std::slice::from_raw_parts(_groups.cast::<[u32; 4]>(), count as usize) };
-            list.note_op(|| format!("barrier groups {:?}", groups.iter().map(|g| (g[0], g[1])).collect::<Vec<_>>()));
+        {
+            list.note_op(|| {
+                format!(
+                    "barrier groups {:?}",
+                    group_slice.iter().map(|g| (g[0], g[1])).collect::<Vec<_>>()
+                )
+            });
             crate::copystat::add(
                 crate::copystat::C::GroupBarriers,
-                groups.iter().map(|g| u64::from(g[1])).sum(),
+                group_slice.iter().map(|g| u64::from(g[1])).sum(),
             );
+        }
+        let skip = barrier_skip_enabled();
+        let scoped = barrier_groups_scoped_enabled();
+        let action = (skip || scoped).then(|| {
+            // SAFETY: `group_slice` comes from a valid title `Barrier` call.
+            unsafe { classify_barrier_groups(group_slice) }
+        });
+        if skip && action.as_ref().is_some_and(|a| !a.needed) {
+            return;
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::GroupCalls, 1);
-        // SAFETY: the same layout; no resource named.
-        let barrier =
-            unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-        // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        if scoped
+            && let Some(action) = action.as_ref()
+            && action.needed
+            && !action.has_texture
+            && let Some(cmd7) = &list.list7
+        {
+            // SAFETY: `cmd7` is an open command list for this submission.
+            unsafe {
+                crate::host::global_barrier(
+                    cmd7,
+                    D3D12_BARRIER_SYNC(action.sync_before as i32),
+                    D3D12_BARRIER_SYNC(action.sync_after as i32),
+                    D3D12_BARRIER_ACCESS(action.access_before as i32),
+                    D3D12_BARRIER_ACCESS(action.access_after as i32),
+                );
+            }
+        } else {
+            // SAFETY: the same layout; no resource named.
+            let barrier =
+                unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+            // SAFETY: an open list.
+            unsafe { list.list.ResourceBarrier(&[barrier]) };
+        }
         list.sync_widened();
     }
     #[cfg(not(windows))]
-    let _ = (this, count);
+    let _ = (this, count, groups);
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
@@ -2390,6 +2669,59 @@ mod tests {
         assert_eq!(release(allocator), 0);
     }
 
+    #[test]
+    fn indirect_single_argument_records_use_their_declared_stride() {
+        for (kind, stride) in [(0, 16), (1, 20), (2, 12), (10, 12), (105, 12)] {
+            let args = [[kind, 0, 0, 0]];
+            assert_eq!(
+                indirect_record_bytes(&args, stride, 1),
+                Some(u64::from(stride))
+            );
+            assert_eq!(
+                indirect_record_bytes(&args, stride + 4, 3),
+                Some(u64::from(stride + 4) * 3)
+            );
+            assert_eq!(indirect_record_bytes(&args, stride - 4, 1), None);
+            assert_eq!(indirect_record_bytes(&args, stride + 1, 1), None);
+            assert_eq!(indirect_record_bytes(&args, stride, 0), None);
+        }
+        assert_eq!(indirect_record_bytes(&[], 12, 1), None);
+        assert_eq!(indirect_record_bytes(&[[999, 0, 0, 0]], 12, 1), None);
+        assert_eq!(indirect_record_bytes(&[[2, 0, 0, 0]; 2], 24, 1), None);
+        let large = u32::MAX - 3;
+        assert_eq!(
+            indirect_record_bytes(&[[2, 0, 0, 0]], large, u32::MAX),
+            Some(u64::from(large) * u64::from(u32::MAX))
+        );
+    }
+
+    #[test]
+    fn indirect_argument_and_count_ranges_stay_inside_the_named_buffer() {
+        let base = 0x1000;
+        // Three padded 16-byte records at an offset of 16.
+        assert_eq!(indirect_buffer_address(base, 64, 16, 48), Some(0x1010));
+        assert_eq!(indirect_buffer_address(base, 64, 20, 48), None);
+        // The last dword of a count buffer is valid; the next is not.
+        assert_eq!(indirect_buffer_address(base, 64, 60, 4), Some(0x103c));
+        assert_eq!(indirect_buffer_address(base, 64, 64, 4), None);
+        assert_eq!(indirect_buffer_address(base, 63, 60, 4), None);
+        assert_eq!(indirect_buffer_address(base, 64, 1, 4), None);
+        assert_eq!(indirect_buffer_address(base, 64, 0, 0), None);
+        assert_eq!(
+            indirect_buffer_address(base, u64::MAX, u64::MAX - 3, 4),
+            None
+        );
+        assert_eq!(indirect_buffer_address(u64::MAX - 3, 64, 4, 4), None);
+        assert_eq!(indirect_buffer_address(u64::MAX - 7, 64, 4, 4), None);
+    }
+
+    #[test]
+    fn indirect_method_keeps_both_console_list_slots() {
+        let method = execute_indirect as *const ();
+        assert_eq!(list_table(false)[59], method);
+        assert_eq!(list_table(true)[61], method);
+    }
+
     /// An offset near `u64::MAX` must not overflow and write outside the
     /// query destination buffer.
     #[test]
@@ -2447,6 +2779,92 @@ mod tests {
         assert!(!read_only_transition(&UAV_BARRIER));
     }
 
+    #[test]
+    fn buffer_barrier_skippable_covers_read_only_and_begin_only() {
+        let mut split_begin = Barrier {
+            kind: 0,
+            flags: 1, // BEGIN_ONLY
+            first: 8 as This,
+            second: 0xffff_ffff | (0x8u64 << 32), // UNORDERED_ACCESS -> PIXEL
+            last: 0x80,
+        };
+        assert!(buffer_barrier_skippable(&split_begin));
+        split_begin.flags = 2; // END_ONLY
+        assert!(!buffer_barrier_skippable(&split_begin));
+        assert!(!buffer_barrier_skippable(&UAV_BARRIER));
+        let ro = Barrier {
+            kind: 0,
+            flags: 0,
+            first: 8 as This,
+            second: 0xffff_ffff | (0x40u64 << 32),
+            last: 0x80,
+        };
+        assert!(buffer_barrier_skippable(&ro));
+    }
+
+    #[test]
+    fn enhanced_barrier_groups_filter_noops_and_accumulate_masks() {
+        let make_group = |kind: u32, num: u32, ptr: *const u8| -> [u32; 4] {
+            let p = ptr as u64;
+            [kind, num, p as u32, (p >> 32) as u32]
+        };
+
+        // 1. No-op sync=0 and read-only->read-only global & buffer barriers are skipped.
+        let global_ro: [[u32; 4]; 2] = [
+            [0, 0x4, 0x8, 0x20],           // sync_before == 0 -> no-op
+            [0x4, 0x8, 0x20, 0x40],        // SHADER_RESOURCE -> CONSTANT_BUFFER/INDEX -> read-only
+        ];
+        let mut buf_ro = [0u32; 10]; // 40 bytes
+        buf_ro[..4].copy_from_slice(&[0x4, 0x8, 0x8000_0000, 0x20]); // NO_ACCESS -> SRV
+        let ro_groups = [
+            make_group(0, 2, global_ro.as_ptr().cast()),
+            make_group(2, 1, buf_ro.as_ptr().cast()),
+        ];
+        let ro_got = unsafe {
+            // SAFETY: valid test arrays.
+            classify_barrier_groups(&ro_groups)
+        };
+        assert_eq!(ro_got, GroupAction::default());
+
+        // 2. Active write->read buffer + global barriers accumulate masks without texture flag.
+        let mut buf_rw = [0u32; 10];
+        buf_rw[..4].copy_from_slice(&[0x40, 0x20, 0x10, 0x20]); // COMPUTE->PIXEL, UAV->SRV
+        let global_rw: [[u32; 4]; 1] = [[0x4, 0x8, 0x10, 0x10]];
+        let rw_groups = [
+            make_group(2, 1, buf_rw.as_ptr().cast()),
+            make_group(0, 1, global_rw.as_ptr().cast()),
+        ];
+        let rw_got = unsafe {
+            // SAFETY: valid test arrays.
+            classify_barrier_groups(&rw_groups)
+        };
+        assert_eq!(
+            rw_got,
+            GroupAction {
+                needed: true,
+                has_texture: false,
+                sync_before: 0x44,
+                sync_after: 0x28,
+                access_before: 0x10,
+                access_after: 0x30,
+            }
+        );
+
+        // 3. Texture group conservatively marks needed + has_texture.
+        let dummy = [0u32; 16];
+        let tex_groups = [make_group(1, 1, dummy.as_ptr().cast())];
+        // SAFETY: kind 1 does not dereference pointer in classify_barrier_groups.
+        assert!(unsafe { classify_barrier_groups(&tex_groups) }.has_texture);
+    }
+
+    #[test]
+    fn buffer_uav_skip_is_opt_in() {
+        assert!(should_emit_buffer_uav(true, false, false));
+        assert!(!should_emit_buffer_uav(true, false, true));
+        assert!(should_emit_buffer_uav(true, true, true));
+        assert!(!should_emit_buffer_uav(false, false, true));
+    }
+
     /// List-owned upload/scratch memory (`allocate_upload`) submitted on a held
     /// queue must stay mapped and GPU-readable across both an immediate list
     /// `Reset` (while reusing the list for a second distinct upload batch) and
@@ -2463,7 +2881,11 @@ mod tests {
     #[cfg(windows)]
     fn allocate_upload_survives_early_reset_body() {
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            assert!(
+                std::env::var_os("VICTORY_REQUIRE_GPU_TESTS").is_none(),
+                "a real D3D12 device is required to verify held upload lifetime"
+            );
+            return;
         };
         // Synchronous, and not while another test runs Flight-1: what it
         // checks right after submitting assumes the submission has run.
@@ -2588,6 +3010,157 @@ mod tests {
 
         assert_eq!(release(queue), 0);
         assert_eq!(release(allocator), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn list_upload_respects_windows_commit_granularity() {
+        let (page, granularity) = upload_page_sizes();
+        let upload = Upload::new(page, granularity).expect("page-sized upload");
+        assert!((upload.start() as usize).is_multiple_of(granularity));
+        assert_eq!(upload_commit(upload.start()), page);
+        let empty = Upload::new(0, 16).expect("zero-byte upload");
+        assert_eq!(upload_commit(empty.start()), page);
+        assert!(Upload::new(usize::MAX, 16).is_none());
+        assert!(Upload::new(usize::MAX, granularity * 2).is_none());
+    }
+
+    #[cfg(windows)]
+    fn upload_page_sizes() -> (usize, usize) {
+        use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+
+        let mut info = SYSTEM_INFO::default();
+        // SAFETY: writable system information structure.
+        unsafe { GetSystemInfo(&mut info) };
+        (info.dwPageSize as usize, info.dwAllocationGranularity as usize)
+    }
+
+    #[cfg(windows)]
+    fn upload_commit(at: *const u8) -> usize {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+
+        let query = |at| {
+            let mut result = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: queries address metadata without accessing its contents.
+            let len = unsafe { VirtualQuery(at, &mut result, size_of_val(&result)) };
+            assert_eq!(len, size_of_val(&result));
+            assert_eq!(result.State, MEM_COMMIT);
+            result
+        };
+        query(query(at.cast()).AllocationBase).RegionSize
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a real D3D12 device and a GPU readback"]
+    fn list_upload_commits_only_its_required_extent() {
+        let host = crate::host::host().expect("a real D3D12 device is required");
+        let _mode = crate::host::ModeGuard::new(false, false);
+        let (page, granularity) = upload_page_sizes();
+        let cases = [
+            ("page boundary", page, 64, page),
+            ("allocation boundary", granularity, granularity, granularity),
+            ("partial page", 257, 16, page),
+            (
+                "large alignment",
+                granularity,
+                2 * granularity,
+                3 * granularity,
+            ),
+        ];
+
+        let null = std::ptr::null();
+        let mut allocator = null;
+        let mut list = null;
+        let mut queue = null;
+        assert_eq!(
+            create_allocator(null, 2, &ALLOCATOR_IIDS[0], &mut allocator),
+            S_OK
+        );
+        assert_eq!(
+            create_list(null, 0, 2, allocator, null, &LIST_IIDS[1], &mut list),
+            S_OK
+        );
+        let queue_desc = crate::queue::QueueDesc::compute();
+        assert_eq!(
+            crate::queue::create(null, &queue_desc, &crate::queue::QUEUE_IID, &mut queue),
+            S_OK
+        );
+        let host_list = host_list(list).expect("real command list");
+        let useful = cases.iter().map(|(_, bytes, _, _)| bytes).sum::<usize>();
+        let (dst, mapped) = host
+            .shared_buffer(useful as u64)
+            .expect("mapped GPU destination");
+        // SAFETY: mapped address of the live destination, of length `useful`.
+        unsafe { mapped.write_bytes(0x5a, useful) };
+        let mut expected = Vec::with_capacity(useful);
+        let mut measured = Vec::new();
+
+        for (n, (case, size, alignment, wanted_commit)) in cases.into_iter().enumerate() {
+            let title = allocate_upload(list, size as u64, alignment as u64);
+            assert!(!title.is_null(), "{case} must allocate");
+            assert!((title as usize).is_multiple_of(alignment));
+            assert!((1 << 32..(1 << 40) - size).contains(&(title as usize)));
+            let committed = upload_commit(title);
+            // SAFETY: the returned aligned upload exposes the requested writable bytes.
+            let bytes = unsafe { std::slice::from_raw_parts_mut(title, size) };
+            assert!(bytes.iter().all(|&x| x == 0), "{case} must start zeroed");
+            for (i, b) in bytes.iter_mut().enumerate() {
+                *b = ((n * 43 + i * 17 + (i / 32)) % 251) as u8;
+            }
+            let offset = expected.len() as u64;
+            expected.extend_from_slice(bytes);
+            let shadow =
+                crate::shadow::find(title as u64, size as u64).expect("registered title upload");
+            let source = title as u64 - shadow.range().0;
+            assert!(shadow.refresh(host_list, title as u64, size as u64));
+            // SAFETY: the list is open; the exact requested GPU copy ranges fit the retained buffers.
+            let backing = unsafe {
+                host_list
+                    .list
+                    .CopyBufferRegion(&dst, offset, &shadow.buffer, source, size as u64);
+                shadow.buffer.GetDesc().Width
+            };
+            let wanted_backing = if alignment <= granularity {
+                size
+            } else {
+                size + alignment
+            };
+            measured.push((
+                case,
+                size,
+                committed,
+                wanted_commit,
+                backing,
+                wanted_backing.next_multiple_of(1 << 16) as u64,
+            ));
+        }
+
+        host_list.keep(&dst);
+        assert_eq!(close(list), S_OK);
+        crate::queue::submit_one(queue, list);
+        // SAFETY: synchronous title submission is complete, with the retained destination still mapped.
+        let actual = unsafe { std::slice::from_raw_parts(mapped, useful) };
+        assert!(actual == expected, "GPU copied different useful bytes");
+        // SAFETY: querying the live D3D12 device after submission.
+        unsafe { host.device.GetDeviceRemovedReason() }
+            .expect("GPU submission completed without device removal");
+        eprintln!(
+            "Checked {useful} useful GPU bytes, Windows page {page}, allocation granularity {granularity}"
+        );
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(list), 0);
+        assert_eq!(release(queue), 0);
+        assert_eq!(release(allocator), 0);
+
+        let mut differs = false;
+        for (case, size, committed, wanted_commit, backing, wanted_backing) in measured {
+            eprintln!(
+                "{case}: useful {size}, committed {committed} (expected {wanted_commit}), D3D12 backing {backing} (expected {wanted_backing})"
+            );
+            differs |= (committed, backing) != (wanted_commit, wanted_backing);
+        }
+        assert!(!differs, "upload memory exceeds the required extent");
     }
 
     /// A stand-in host list for `restart_hosts` (tests).

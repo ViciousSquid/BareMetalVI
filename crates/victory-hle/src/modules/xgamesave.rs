@@ -20,7 +20,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{CString, c_char, c_void};
-use std::io::Write as _;
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -186,26 +186,33 @@ fn version_number(file: &str) -> Option<u64> {
     (n > 0 && format!("v{n}") == file).then_some(n)
 }
 
-/// The names in version folder `dir`: container, display, blobs; `None` if
-/// its manifest is missing or does not parse.
+/// The names in version folder `dir`: container, display, blobs. Return
+/// `None` if the manifest is missing or invalid or a listed blob is not a file.
 fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
     let bytes = match std::fs::read(dir.join(MANIFEST)) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
     let Some(mut names) = parse_manifest(&bytes) else {
         return Ok(None);
     };
     let blobs = names.split_off(2);
+    for i in 0..blobs.len() {
+        match std::fs::metadata(dir.join(i.to_string())) {
+            Ok(info) if info.is_file() => {}
+            Ok(_) => return Ok(None),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
     let [name, display] = <[String; 2]>::try_from(names).expect("two names, checked by the parser");
     Ok(Some((name, display, blobs)))
 }
 
-/// The container's newest readable committed version, if any. Removes what
-/// a crash left: unfinished versions, and versions older than that one.
-/// An unreadable newer folder (a stray, or a broken manifest) is neither
-/// taken nor removed, and never costs the version below it.
+/// The container's newest complete committed version, if any. Removes
+/// unfinished versions and versions older than the one selected. An
+/// incomplete newer version is left in place and skipped.
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     let mut committed = Vec::new();
     let mut highest = 0;
@@ -213,7 +220,12 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         let file = entry.file_name();
         let file = file.to_string_lossy();
         if file.ends_with(".new") {
-            std::fs::remove_dir_all(entry.path())?;
+            // As far as it goes: an unfinished version is never read, and a
+            // file another program holds (a virus scanner, a backup) must
+            // not make the container unreadable.
+            if let Err(e) = std::fs::remove_dir_all(entry.path()) {
+                tracing::debug!(dir = %entry.path().display(), %e, "an unfinished save version stays for now");
+            }
         } else if let Some(n) = version_number(&file) {
             highest = highest.max(n);
             if entry.file_type().is_ok_and(|t| t.is_dir()) {
@@ -230,8 +242,16 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         let Some((name, display, blobs)) = load(&version)? else {
             continue;
         };
+        // Older versions go as far as they can. The newest readable one is
+        // the container whatever is left below it, and a file another
+        // program holds without letting it be deleted fails the removal:
+        // returning that error made every save fail for as long as it was
+        // held (while a virus scanner or a backup had it open).
         for old in &committed[at + 1..] {
-            std::fs::remove_dir_all(dir.join(format!("v{old}")))?;
+            let path = dir.join(format!("v{old}"));
+            if let Err(e) = std::fs::remove_dir_all(&path) {
+                tracing::info!(dir = %path.display(), %e, "an older save version stays for now; it goes at a later save");
+            }
         }
         return Ok(Some(Version {
             dir: version,
@@ -241,10 +261,10 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
             blobs,
         }));
     }
-    // Versions exist but none reads: keep them all, and refuse.
+    // No complete version: keep what remains for recovery.
     Err(std::io::Error::new(
         std::io::ErrorKind::InvalidData,
-        "no save version has a readable manifest",
+        "no complete save version could be loaded",
     ))
 }
 
@@ -323,10 +343,13 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
             if let Ok(Some(v)) = current(&path) {
                 out.push((v.name, path));
             }
-        } else if let Some(name) = decode(&file)
-            && let Some(dir) = migrate(root, &name, &path)
-        {
-            out.push((name, dir));
+        } else if let Some(name) = decode(&file) {
+            match migrate(root, &name, &path) {
+                Ok(dir) => out.push((name, dir)),
+                Err(error) => {
+                    tracing::warn!(dir = %path.display(), %error, "could not migrate legacy save");
+                }
+            }
         }
     }
     out.sort();
@@ -335,29 +358,30 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
 
 /// Moves a container of the old layout (blob files named by encoded name,
 /// a `.display` file) into a committed version, then removes it.
-fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
+fn migrate(root: &Path, name: &str, old: &Path) -> std::io::Result<PathBuf> {
     let dir = container_dir(root, name);
-    let done = current_named(&dir, name).ok()?.is_some(); // a crash after the commit
+    let done = current_named(&dir, name)?.is_some(); // a crash after the commit
     if !done {
         let display = std::fs::read_to_string(old.join(".display")).unwrap_or_default();
-        let mut blobs: Vec<(String, Vec<u8>)> = std::fs::read_dir(old)
-            .ok()?
-            .flatten()
-            .filter_map(|e| {
-                let blob = decode(e.file_name().to_str()?)?;
-                Some((blob, std::fs::read(e.path()).ok()?))
-            })
-            .collect();
+        let mut blobs = Vec::new();
+        for entry in std::fs::read_dir(old)? {
+            let entry = entry?;
+            let file = entry.file_name();
+            let Some(blob) = file.to_str().and_then(decode) else {
+                continue;
+            };
+            blobs.push((blob, std::fs::read(entry.path())?));
+        }
         blobs.sort();
         let sources: Vec<_> = blobs
             .iter()
             .map(|(n, d)| (n.as_str(), Source::Data(d)))
             .collect();
-        commit(&dir, 1, name, &display, &sources).ok()?;
+        commit(&dir, 1, name, &display, &sources)?;
     }
-    std::fs::remove_dir_all(old).ok()?;
+    std::fs::remove_dir_all(old)?;
     tracing::info!(container = name, "game save moved to the versioned layout");
-    Some(dir)
+    Ok(dir)
 }
 
 fn used_bytes(root: &Path) -> u64 {
@@ -396,6 +420,13 @@ fn take<T>(handle: *mut T) {
         // SAFETY: as in `get`; closing ends the handle.
         drop(unsafe { Box::from_raw(handle) });
     }
+}
+/// Nulls a handle the title asked for before anything can fail: the GDK
+/// documents these as null on failure (`_Outptr_result_nullonfailure_`),
+/// and titles close whatever handle they hold, without checking that the
+/// call that should have given it worked.
+fn clear<T>(out: *mut *mut T) {
+    let _ = put(out, std::ptr::null_mut());
 }
 
 impl Provider {
@@ -686,6 +717,7 @@ extern "system" fn initialize_result(
     block: *mut AsyncBlock,
     out: *mut *mut Provider,
 ) -> HRESULT {
+    clear(out);
     xasync::result(block, (&raw const INIT).cast(), out)
 }
 extern "system" fn close_provider(_: This, provider: *mut Provider) {
@@ -763,6 +795,7 @@ extern "system" fn create_container(
     name: *const c_char,
     out: *mut *mut Container,
 ) -> HRESULT {
+    clear(out);
     let (Some(p), Some(name)) = (get(provider), text(name)) else {
         return E_INVALIDARG;
     };
@@ -812,11 +845,14 @@ extern "system" fn read_blobs(
     size: usize,
     out: *mut u8,
 ) -> HRESULT {
+    if count.is_null() {
+        return E_INVALIDARG;
+    }
     let Some(c) = get(container) else {
         return E_INVALIDARG;
     };
-    // SAFETY: the title passes its count.
-    let wanted = unsafe { count.as_ref() }.copied().unwrap_or(0);
+    // SAFETY: the title supplies the required count, checked above for null.
+    let wanted = unsafe { count.read() };
     let blobs = match read(c, names(blob_names, wanted)) {
         Ok(blobs) => blobs,
         Err(hr) => return hr,
@@ -852,6 +888,9 @@ extern "system" fn read_result(
     out: *mut u8,
     count: *mut u32,
 ) -> HRESULT {
+    if count.is_null() {
+        return E_INVALIDARG;
+    }
     let mut used = 0;
     let hr = xasync::XAsyncGetResult(block, (&raw const READ).cast(), size, out.cast(), &mut used);
     // The documented error for a small buffer; the result stays for a
@@ -887,6 +926,7 @@ extern "system" fn create_update(
     display: *const c_char,
     out: *mut *mut Update,
 ) -> HRESULT {
+    clear(out);
     let Some(c) = get(container) else {
         return E_INVALIDARG;
     };
@@ -951,26 +991,82 @@ extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     xasync::XAsyncGetResult(block, (&raw const SUBMIT).cast(), 0, none, none.cast())
 }
 
+// The blocking calls, which the GDK's samples use as much as the async ones.
+
+extern "system" fn initialize(
+    _: This,
+    _user: *const c_void,
+    config: *const c_char,
+    _sync_on_demand: bool,
+    out: *mut *mut Provider,
+) -> HRESULT {
+    let saves = runtime::title().saves();
+    if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
+        return NO_ACCESS;
+    }
+    match Provider::open(&saves, text(config).as_deref()) {
+        Ok(p) => put(out, give(p)),
+        Err(hr) => hr,
+    }
+}
+extern "system" fn quota(_: This, provider: *const Provider, out: *mut i64) -> HRESULT {
+    get(provider).map_or(E_INVALIDARG, |p| put(out, p.remaining() as i64))
+}
+extern "system" fn delete_container(_: This, provider: *const Provider, name: *const c_char) -> HRESULT {
+    match (get(provider), text(name)) {
+        (Some(p), Some(name)) if valid_container(&name) => delete(&p.root, &name),
+        (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
+        _ => E_INVALIDARG,
+    }
+}
+/// The containers whose names start with `prefix`.
+extern "system" fn containers_by_name(
+    _: This,
+    provider: *const Provider,
+    prefix: *const c_char,
+    context: *mut c_void,
+    callback: Option<ContainerCallback>,
+) -> HRESULT {
+    let (Some(p), Some(callback)) = (get(provider), callback) else {
+        return E_INVALIDARG;
+    };
+    let prefix = text(prefix).unwrap_or_default();
+    report(&p.root, |n| n.starts_with(&prefix), context, callback);
+    S_OK
+}
+/// Every blob of the container.
+extern "system" fn all_blobs(
+    this: This,
+    container: *const Container,
+    context: *mut c_void,
+    callback: Option<BlobCallback>,
+) -> HRESULT {
+    enumerate_blobs(this, container, std::ptr::null(), context, callback)
+}
+extern "system" fn submit(_: This, update: *const Update) -> HRESULT {
+    get(update).map_or(E_INVALIDARG, Update::submit)
+}
+
 static VTABLE: Methods<30> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
-    missing::<3> as *const (),         // 0x18 initialize (blocking)
+    initialize as *const (),           // 0x18
     initialize_async as *const (),     // 0x20
     initialize_result as *const (),    // 0x28
     close_provider as *const (),       // 0x30
-    missing::<7> as *const (),         // 0x38 remaining quota (blocking)
+    quota as *const (),                // 0x38
     quota_async as *const (),          // 0x40
     quota_result as *const (),         // 0x48
-    missing::<10> as *const (),        // 0x50 delete (blocking)
+    delete_container as *const (),     // 0x50
     delete_async as *const (),         // 0x58
     delete_result as *const (),        // 0x60
     container_info as *const (),       // 0x68
     enumerate_containers as *const (), // 0x70
-    missing::<15> as *const (),        // 0x78 by name prefix
+    containers_by_name as *const (),   // 0x78 by name prefix
     create_container as *const (),     // 0x80
     close_container as *const (),      // 0x88
-    missing::<18> as *const (),        // 0x90 all blob info
+    all_blobs as *const (),            // 0x90 all blob info
     enumerate_blobs as *const (),      // 0x98 by name prefix
     read_blobs as *const (),           // 0xa0
     read_async as *const (),           // 0xa8
@@ -979,7 +1075,7 @@ static VTABLE: Methods<30> = Methods([
     close_update as *const (),         // 0xc0
     write_blob as *const (),           // 0xc8
     delete_blob as *const (),          // 0xd0
-    missing::<27> as *const (),        // 0xd8 submit (blocking)
+    submit as *const (),               // 0xd8
     submit_async as *const (),         // 0xe0
     submit_result as *const (),        // 0xe8
 ]);
@@ -1030,6 +1126,52 @@ mod tests {
         // Replacing a blob of the same size fits a full quota.
         assert_eq!(no_room(mb, mb, QUOTA, 100 * mb), None);
         assert_eq!(no_room(mb, 0, 0, mb), None);
+    }
+
+    /// A file of an older version held by another program (a virus scanner,
+    /// a backup copy in progress) keeps that version from being removed.
+    /// The saves after it must not fail for that: the newest readable
+    /// version is the container whatever is left below it, and what is left
+    /// goes at a later save.
+    #[cfg(windows)]
+    #[test]
+    fn an_older_version_that_cannot_be_removed_does_not_fail_the_saves_after_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = container_dir(root.path(), "Slot");
+        let versions = || {
+            let entries = std::fs::read_dir(&dir).unwrap().flatten();
+            entries
+                .filter(|e| e.file_name().to_string_lossy().starts_with('v'))
+                .count()
+        };
+        assert_eq!(update(root.path(), "one", &[("a", Some("first a"))]), S_OK);
+        let first = current(&dir).unwrap().unwrap();
+        // Opened with no sharing: nobody else can delete it while it is held.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(first.blob(0))
+            .unwrap();
+        assert_eq!(update(root.path(), "two", &[("a", Some("second a"))]), S_OK);
+        assert_eq!(
+            state(root.path()),
+            Some(("two".into(), vec![("a".into(), "second a".into())]))
+        );
+        assert_eq!(update(root.path(), "three", &[("a", Some("third a"))]), S_OK);
+        assert_eq!(
+            state(root.path()),
+            Some(("three".into(), vec![("a".into(), "third a".into())]))
+        );
+        assert!(first.blob(0).exists(), "the held file is still there");
+        // Let go of: the next look at the container removes what was left.
+        drop(held);
+        assert_eq!(update(root.path(), "four", &[("a", Some("fourth a"))]), S_OK);
+        assert_eq!(
+            state(root.path()),
+            Some(("four".into(), vec![("a".into(), "fourth a".into())]))
+        );
+        assert_eq!(versions(), 1);
     }
 
     fn update(root: &Path, display: &str, changes: &[(&str, Option<&str>)]) -> HRESULT {
@@ -1273,6 +1415,41 @@ mod tests {
         assert_eq!((v.dir.file_name(), v.display.as_str()), (Some("v1".as_ref()), "Chapter 1"));
     }
 
+    #[test]
+    fn legacy_migration_preserves_the_original_on_a_blob_read_error() {
+        let saves = tempfile::tempdir().unwrap();
+        let root = saves
+            .path()
+            .join(format!("{:016X}", xuser::XUID))
+            .join("scid");
+        let old = root.join("Player");
+        let blocked = old.join("Save%20Game%20Header");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::write(old.join("Save%20Game%20Data"), b"data").unwrap();
+        std::fs::write(old.join(".display"), b"Chapter 1").unwrap();
+
+        let provider = Provider::open(saves.path(), Some("scid")).unwrap();
+        let container = provider.container("Player");
+        assert!(blocked.is_dir(), "the original save folder was removed");
+        assert_eq!(
+            std::fs::read(old.join("Save%20Game%20Data")).unwrap(),
+            b"data"
+        );
+        assert!(!container.dir.exists(), "a partial version was published");
+
+        std::fs::remove_dir(&blocked).unwrap();
+        std::fs::write(blocked, b"header").unwrap();
+        Provider::open(saves.path(), Some("scid")).unwrap();
+        assert!(!old.exists());
+        assert_eq!(
+            read(&container, None).unwrap(),
+            [
+                ("Save Game Data".into(), b"data".to_vec()),
+                ("Save Game Header".into(), b"header".to_vec())
+            ]
+        );
+    }
+
     /// An empty configuration id names none. As a folder name it would be
     /// the folder every configuration lives in, whose folders then look
     /// like containers of the old layout and are converted away.
@@ -1296,6 +1473,103 @@ mod tests {
         let other = Provider::open(saves.path(), Some("other")).unwrap();
         assert_eq!(state(&other.root), None);
         assert_eq!(state(&scid.root), kept);
+    }
+
+    /// The blocking calls: initialize, quota, submit, enumerate by name
+    /// prefix and all blobs, delete.
+    #[test]
+    fn the_blocking_calls_save_and_enumerate() {
+        let this: This = &OBJECT;
+        let saves = tempfile::tempdir().unwrap();
+        let provider = give(Provider::open(saves.path(), Some("sync")).unwrap());
+        type Quota = extern "system" fn(This, *const Provider, *mut i64) -> HRESULT;
+        let mut left = 0i64;
+        assert_eq!(method::<Quota>(&OBJECT, 0x38)(this, provider, &mut left), S_OK);
+        assert!(left > 0 && left as u64 <= QUOTA, "{left}");
+
+        type Submit = extern "system" fn(This, *const Update) -> HRESULT;
+        for name in ["Slot_1", "Slot_2", "Other"] {
+            let update = give(Update {
+                name: name.into(),
+                dir: container_dir(&get(provider).unwrap().root, name),
+                display: None,
+                changes: vec![("a".into(), Some(b"aa".to_vec())), ("b".into(), Some(b"b".to_vec()))],
+            });
+            assert_eq!(method::<Submit>(&OBJECT, 0xd8)(this, update), S_OK);
+            close_update(this, update);
+        }
+
+        extern "system" fn container(info: *const ContainerInfo, context: *mut c_void) -> bool {
+            // SAFETY: valid during the callback; the context is the test's vector.
+            let (info, out) = unsafe { (&*info, &mut *context.cast::<Vec<String>>()) };
+            out.push(text(info.name).unwrap());
+            true
+        }
+        type ByName = extern "system" fn(This, *const Provider, *const c_char, *mut c_void, Option<ContainerCallback>) -> HRESULT;
+        let mut found: Vec<String> = Vec::new();
+        let by_name = method::<ByName>(&OBJECT, 0x78);
+        assert_eq!(by_name(this, provider, c"Slot".as_ptr(), (&raw mut found).cast(), Some(container)), S_OK);
+        found.sort();
+        assert_eq!(found, ["Slot_1", "Slot_2"]);
+
+        extern "system" fn blob(info: *const BlobInfo, context: *mut c_void) -> bool {
+            // SAFETY: as above.
+            let (info, out) = unsafe { (&*info, &mut *context.cast::<Vec<(String, u32)>>()) };
+            out.push((text(info.name).unwrap(), info.size));
+            true
+        }
+        type AllBlobs = extern "system" fn(This, *const Container, *mut c_void, Option<BlobCallback>) -> HRESULT;
+        let slot = give(get(provider).unwrap().container("Slot_1"));
+        let mut blobs: Vec<(String, u32)> = Vec::new();
+        assert_eq!(method::<AllBlobs>(&OBJECT, 0x90)(this, slot, (&raw mut blobs).cast(), Some(blob)), S_OK);
+        assert_eq!(blobs, [("a".into(), 2), ("b".into(), 1)]);
+        close_container(this, slot);
+
+        type Delete = extern "system" fn(This, *const Provider, *const c_char) -> HRESULT;
+        let delete = method::<Delete>(&OBJECT, 0x50);
+        assert_eq!(delete(this, provider, c"bad name".as_ptr()), INVALID_CONTAINER_NAME);
+        assert_eq!(delete(this, provider, c"Slot_2".as_ptr()), S_OK);
+        found.clear();
+        assert_eq!(by_name(this, provider, c"".as_ptr(), (&raw mut found).cast(), Some(container)), S_OK);
+        found.sort();
+        assert_eq!(found, ["Other", "Slot_1"]);
+        close_provider(this, provider);
+    }
+
+    #[test]
+    fn a_failed_create_leaves_a_null_handle() {
+        let this: This = &OBJECT;
+        let saves = tempfile::tempdir().unwrap();
+        let provider = give(Provider::open(saves.path(), Some("scid")).unwrap());
+        // What an uninitialized handle variable may hold.
+        fn garbage<T>() -> *mut T {
+            std::ptr::without_provenance_mut(0x1234)
+        }
+
+        let mut container = garbage();
+        let bad = c"bad name".as_ptr();
+        let hr = create_container(this, provider, bad, &mut container);
+        assert_eq!(hr, INVALID_CONTAINER_NAME);
+        assert!(container.is_null());
+
+        let mut update = garbage();
+        let hr = create_update(this, std::ptr::null(), c"x".as_ptr(), &mut update);
+        assert_eq!(hr, E_INVALIDARG);
+        assert!(update.is_null());
+
+        // A provider that could not be opened (its folder could not be made).
+        let mut b = block();
+        xasync::finished_with(&mut b, (&raw const INIT).cast(), Err(NO_ACCESS));
+        let mut opened = garbage();
+        let hr = initialize_result(this, &mut b, &mut opened);
+        assert_eq!(hr, NO_ACCESS);
+        assert!(opened.is_null());
+
+        // So closing what the title holds, as it does, is harmless.
+        close_container(this, container);
+        close_update(this, update);
+        close_provider(this, opened);
+        close_provider(this, provider);
     }
 
     #[test]
@@ -1403,6 +1677,17 @@ mod tests {
         let mut buffer = vec![0u64; size.div_ceil(8)];
         let mut count = 0;
         assert_eq!(
+            read_result(
+                this,
+                &mut b,
+                size,
+                buffer.as_mut_ptr().cast(),
+                std::ptr::null_mut()
+            ),
+            E_INVALIDARG
+        );
+        assert!(buffer.iter().all(|&word| word == 0));
+        assert_eq!(
             read_result(this, &mut b, 8, buffer.as_mut_ptr().cast(), &mut count),
             BUFFER_TOO_SMALL
         );
@@ -1440,6 +1725,19 @@ mod tests {
                 *mut u8,
             ) -> HRESULT,
         >(&OBJECT, 0xa0);
+        buffer.fill(0);
+        assert_eq!(
+            read_now(
+                this,
+                container,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                size,
+                buffer.as_mut_ptr().cast()
+            ),
+            E_INVALIDARG
+        );
+        assert!(buffer.iter().all(|&word| word == 0));
         assert_eq!(
             read_now(
                 this,
@@ -1505,17 +1803,30 @@ mod tests {
     }
 
     /// A newer version folder that does not read (an empty folder, a file,
-    /// a broken manifest) neither hides the committed save, nor removes it,
-    /// nor blocks the next update, which goes above it.
+    /// a broken manifest or a missing blob) neither hides the committed save,
+    /// nor removes it, nor blocks the next update, which goes above it.
     #[test]
     fn an_unreadable_newer_version_does_not_cost_the_save() {
         type Make = fn(&Path);
-        let strays: [(&str, Make); 3] = [
+        let strays: [(&str, Make); 5] = [
             ("empty folder", |p| std::fs::create_dir(p).unwrap()),
             ("file", |p| std::fs::write(p, b"not a version").unwrap()),
             ("broken manifest", |p| {
                 std::fs::create_dir(p).unwrap();
                 std::fs::write(p.join(MANIFEST), [9, 0, 0, 0, b'x']).unwrap();
+            }),
+            ("missing blob", |p| {
+                std::fs::create_dir(p).unwrap();
+                std::fs::write(
+                    p.join(MANIFEST),
+                    manifest("Slot", "incomplete", &["a", "b"]),
+                )
+                .unwrap();
+                std::fs::write(p.join("0"), b"new a").unwrap();
+            }),
+            ("directory in place of a blob", |p| {
+                std::fs::create_dir_all(p.join("0")).unwrap();
+                std::fs::write(p.join(MANIFEST), manifest("Slot", "incomplete", &["a"])).unwrap();
             }),
         ];
         for (what, make) in strays {
@@ -1525,8 +1836,9 @@ mod tests {
             let slot = container_dir(root, "Slot");
             make(&slot.join("v2"));
 
-            assert_eq!(state(root), old_state(), "{what}: read");
+            current_named(&slot, "Slot").unwrap();
             assert!(slot.join("v1").is_dir(), "{what}: v1 was removed");
+            assert_eq!(state(root), old_state(), "{what}: read");
 
             assert_eq!(update(root, "two", &[("a", Some("new a"))]), S_OK, "{what}: update");
             let blobs = vec![("a".into(), "new a".into()), ("b".into(), "old b".into())];
@@ -1552,5 +1864,38 @@ mod tests {
         assert_eq!(update(root, "two", &[("a", Some("new a"))]), NO_ACCESS);
         assert!(slot.join("v1").join("0").is_file());
         assert!(!slot.join("v2").exists());
+    }
+
+    #[test]
+    fn a_save_with_no_complete_version_is_refused_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(
+            update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]),
+            S_OK
+        );
+        let slot = container_dir(root, "Slot");
+        std::fs::remove_file(slot.join("v1/1")).unwrap();
+
+        let c = Provider { root: root.into() }.container("Slot");
+        assert_eq!(read(&c, Some(vec!["a".into()])).err(), Some(NO_ACCESS));
+        assert_eq!(update(root, "two", &[("b", Some("new b"))]), NO_ACCESS);
+        assert_eq!(std::fs::read(slot.join("v1/0")).unwrap(), b"old a");
+        assert!(!slot.join("v2").exists());
+    }
+}
+
+/// Sizes and offsets as the GDK 2610 headers lay them out (a C++ probe
+/// compiled against them).
+#[cfg(test)]
+mod abi {
+    use super::*;
+
+    #[test]
+    fn layouts_match_the_gdk() {
+        assert_layout!(ContainerInfo, 48, {
+            name: 0, display_name: 8, blob_count: 16, total_size: 24, last_modified: 32, needs_sync: 40,
+        });
+        assert_layout!(BlobInfo, 16, { name: 0, size: 8 });
     }
 }

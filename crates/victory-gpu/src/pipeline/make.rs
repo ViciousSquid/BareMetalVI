@@ -14,8 +14,13 @@
 //! Pipelines a draw waits for go ahead of those started early (at the
 //! title's creation, because an earlier run drew them).
 //!
+//! Compute dispatches are not dropped that way: they wait for their
+//! pipelines, which go first (`schedule`), since compute work feeds what
+//! later frames build on (a first world frame that lost 36 to 102 of them
+//! left GTA VI's interiors nearly black for the rest of a run).
+//!
 //! shortcut: the budget (half a second of waiting per title frame) is a
-//! guess; a pass the title runs only once and whose pipeline takes longer
+//! guess; a draw the title makes only once and whose pipeline takes longer
 //! is lost.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -45,7 +50,6 @@ pub(crate) struct Pending {
     now: AtomicBool,
     taken: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
-    #[cfg(feature = "diagnostics")]
     refusal: OnceLock<(&'static str, Option<i32>)>,
     #[cfg(feature = "diagnostics")]
     pub(super) skipped_shader: Option<String>,
@@ -82,10 +86,21 @@ impl Pending {
         });
         #[cfg(feature = "diagnostics")]
         let skipped_shader = super::skipped_shader(&shaders, skip_hashes).map(str::to_owned);
+        let policy_filtered = shaders.iter().any(|shader| {
+            if super::super::pipeline_filter::reason(&shader.full_hash).is_some() {
+                super::super::pipeline_filter::note_match(&shader.full_hash);
+                true
+            } else {
+                false
+            }
+        });
         let made = OnceLock::new();
         // Publish the completed result before the pipeline can be queued.
         #[cfg(feature = "diagnostics")]
-        if skipped_shader.is_some() {
+        let omitted = policy_filtered || skipped_shader.is_some();
+        #[cfg(not(feature = "diagnostics"))]
+        let omitted = policy_filtered;
+        if omitted {
             let _ = made.set(None);
         }
         let compute = graphics.is_none()
@@ -105,7 +120,6 @@ impl Pending {
             now: AtomicBool::new(false),
             taken: AtomicBool::new(false),
             made,
-            #[cfg(feature = "diagnostics")]
             refusal: OnceLock::new(),
             #[cfg(feature = "diagnostics")]
             skipped_shader,
@@ -117,9 +131,8 @@ impl Pending {
         self.making_since.get_or_init(Instant::now);
         self.made.get_or_init(|| {
             let (started, cpu) = (Instant::now(), super::thread_cpu());
-            let made = HostPipeline::new(&self.shaders, self.graphics.as_deref(), |_reason, _code| {
-                #[cfg(feature = "diagnostics")]
-                let _ = self.refusal.set((_reason, _code));
+            let made = HostPipeline::new(&self.shaders, self.graphics.as_deref(), |reason, code| {
+                let _ = self.refusal.set((reason, code));
             });
             #[cfg(feature = "diagnostics")]
             log_built(&self.key);
@@ -151,11 +164,12 @@ pub(crate) fn key(shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) -> 
     key.finalize().to_hex()[..32].to_owned()
 }
 
-/// Why a draw lacks a host pipeline (diagnostics): skipped shader, still
-/// building, a recorded refusal (with optional HRESULT and shader list), or
-/// the shaders that failed to translate. `None` if it has one.
-#[cfg(feature = "diagnostics")]
+/// Why a draw lacks a host pipeline (diagnostics, or `VICTORY_DROP_WHY=1`):
+/// skipped shader, still building, a recorded refusal (with optional HRESULT
+/// and shader list), or the shaders that failed to translate. `None` if it
+/// has one.
 pub(crate) fn missing(p: &Pending) -> Option<String> {
+    #[cfg(feature = "diagnostics")]
     if let Some(hash) = p.skipped_shader.as_deref() {
         return Some(format!("skipped shader {hash}"));
     }
@@ -222,7 +236,7 @@ fn log(what: &str, key: &str, rest: impl FnOnce() -> String) {
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
 /// Per-frame graphics and compute wait budgets.
-static BUDGETS: WaitBudgets = WaitBudgets::new();
+static BUDGETS: std::sync::LazyLock<WaitBudgets> = std::sync::LazyLock::new(WaitBudgets::new);
 
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
@@ -345,10 +359,15 @@ pub(crate) fn early(p: &Arc<Pending>) {
 }
 
 /// Waits for `p` while frame `frame` has budget left. Compute pipelines with
-/// `VICTORY_SYNC_COMPUTE_PSO` enabled wait against a dedicated bounded
-/// wall-clock window so cold one-time dispatches are not dropped behind
-/// graphics compilation.
+/// `VICTORY_SYNC_COMPUTE_PSO` enabled wait until they are made (unless the
+/// compiler stalls on one, or `VICTORY_COMPUTE_FRAME_BUDGET` bounds the
+/// frame's compute waits), so a cold frame does not lose title compute work
+/// that later frames build on.
 fn wait(p: &Pending, frame: u64) {
+    /// A compute wait this long is reported.
+    const LONG_COMPUTE_WAIT: Duration = Duration::from_millis(500);
+    /// Compute waits that long, since the start.
+    static LONG_COMPUTE_WAITS: AtomicU64 = AtomicU64::new(0);
     let outcome = BUDGETS.wait_for(
         frame,
         p.compute,
@@ -357,13 +376,24 @@ fn wait(p: &Pending, frame: u64) {
         &DONE,
     );
     if outcome.compute_timed_out && !p.compute_dropped.swap(true, Ordering::Relaxed) {
-        tracing::info!(
+        tracing::warn!(
             shaders = ?p.shaders,
             frame,
             waited_ms = outcome.waited.as_millis() as u64,
             budget_secs = COMPUTE_BUDGET.as_secs(),
-            "compute dispatch dropped: pipeline was not ready within the frame compute wait budget"
+            "compute dispatch dropped: pipeline was not ready within the compute wait budget"
         );
+    }
+    if outcome.used_compute_budget && outcome.ready && outcome.waited >= LONG_COMPUTE_WAIT {
+        let n = LONG_COMPUTE_WAITS.fetch_add(1, Ordering::Relaxed);
+        if n < 64 || n.is_power_of_two() {
+            tracing::info!(
+                shaders = ?p.shaders,
+                frame,
+                waited_ms = outcome.waited.as_millis() as u64,
+                "a compute dispatch waited for its cold pipeline (not dropped)"
+            );
+        }
     }
     if outcome.pipeline_timed_out && !p.compute_given_up.swap(true, Ordering::Relaxed) {
         tracing::warn!(
@@ -534,11 +564,9 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(matches!(p.made.get(), Some(None)));
-        #[cfg(feature = "diagnostics")]
         assert_eq!(missing(&p).as_deref(), Some("no vertex or mesh shader"));
     }
 
-    #[cfg(feature = "diagnostics")]
     #[test]
     fn missing_formats_static_refusal_driver_hresult_and_skipped_shader() {
         let shader = Arc::new(Shader {
@@ -552,7 +580,12 @@ mod tests {
         });
 
         // 1. Driver refusal keeps HRESULT (hex) and shader identity.
-        let driver = Pending::new(vec![shader.clone()], None, &[]);
+        let driver = Pending::new(
+            vec![shader.clone()],
+            None,
+            #[cfg(feature = "diagnostics")]
+            &[],
+        );
         driver
             .refusal
             .set(("compute pipeline refused", Some(0x80070057u32 as i32)))
@@ -565,7 +598,12 @@ mod tests {
         );
 
         // 2. Static refusal with shaders includes reason and shader list; without shaders keeps bare reason.
-        let static_with = Pending::new(vec![shader.clone()], None, &[]);
+        let static_with = Pending::new(
+            vec![shader.clone()],
+            None,
+            #[cfg(feature = "diagnostics")]
+            &[],
+        );
         static_with
             .refusal
             .set(("the host GPU has no 64-bit atomics on typed heap resources", None))
@@ -576,7 +614,12 @@ mod tests {
             Some("the host GPU has no 64-bit atomics on typed heap resources [compute abcdef0123456789]")
         );
 
-        let static_empty = Pending::new(Vec::new(), None, &[]);
+        let static_empty = Pending::new(
+            Vec::new(),
+            None,
+            #[cfg(feature = "diagnostics")]
+            &[],
+        );
         static_empty
             .refusal
             .set(("no vertex or mesh shader", None))
@@ -588,12 +631,17 @@ mod tests {
         );
 
         // 3. Skipped shader keeps its dedicated label.
-        let hashes = crate::pipeline::parse_skip_hashes("ABCDEF0123456789");
-        let skipped = Pending::new(vec![shader], None, &hashes);
-        assert_eq!(
-            missing(&skipped).as_deref(),
-            Some("skipped shader abcdef0123456789")
-        );
+        #[cfg(feature = "diagnostics")]
+        {
+            let hashes = crate::pipeline::parse_skip_hashes("ABCDEF0123456789");
+            let skipped = Pending::new(vec![shader], None, &hashes);
+            assert_eq!(
+                missing(&skipped).as_deref(),
+                Some("skipped shader abcdef0123456789")
+            );
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        drop(shader);
     }
 
     #[test]
@@ -649,5 +697,40 @@ mod tests {
         assert!(matches!(cold.made.get(), Some(None)));
         assert!(matches!(warm.made.get(), Some(None)));
         assert!(shader.translated.get().is_none());
+    }
+
+    #[test]
+    fn installed_filter_stops_pending_warm_and_direct_host_pipeline() {
+        let full_hash = *blake3::hash(b"pipeline filter synthetic unit-test shader").as_bytes();
+        crate::pipeline_filter::install(vec![(full_hash, "TEST_PIPELINE_FILTER".into())])
+            .unwrap();
+        let hash = blake3::Hash::from_bytes(full_hash).to_hex()[..16].to_owned();
+        let shader = Arc::new(Shader {
+            stage: "compute",
+            hash,
+            full_hash,
+            size: 4,
+            container: std::sync::Mutex::new(vec![0; 4]),
+            translated: OnceLock::new(),
+            spilled: OnceLock::new(),
+        });
+        let pending = Arc::new(Pending::new(
+            vec![shader.clone()],
+            None,
+            #[cfg(feature = "diagnostics")]
+            &[],
+        ));
+
+        assert!(matches!(pending.made.get(), Some(None)));
+        early(&pending);
+        pending.make();
+        assert!(!pending.queued.load(Ordering::Relaxed));
+        assert!(shader.translated.get().is_none());
+        assert!(
+            crate::pipeline::host::HostPipeline::new(std::slice::from_ref(&shader), None, |_, _| {})
+                .is_none()
+        );
+        assert!(shader.translated.get().is_none());
+        assert_eq!(crate::pipeline_filter::reason(&full_hash), Some("TEST_PIPELINE_FILTER"));
     }
 }

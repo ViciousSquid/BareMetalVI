@@ -160,7 +160,12 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             add_run(Why::Submission, entered);
             pump_unlocked(Why::Submission);
         } else {
-            pump(&mut held, Why::Submission);
+            // The submission has landed and the queues' lock is free: a
+            // listed frame's per-submission dumps run now, not inside the
+            // submission they follow (#585). Behind the submit worker or
+            // Flight-1 the pump runs elsewhere: `present` dumps what it
+            // recorded.
+            pump_then_dump(held, Why::Submission);
         }
         return;
     }
@@ -199,12 +204,28 @@ pub(crate) fn wait_for_test(this: This, fence: This, value: u64) -> HRESULT {
     wait(this, fence, value)
 }
 
+/// Whether the queue has a FIFO item besides its currently running action.
+#[cfg(all(windows, test))]
+pub(crate) fn pending_operation_for_test(this: This) -> bool {
+    held()
+        .blocked(&read_value)
+        .iter()
+        .any(|&(queue, ..)| queue == this as usize)
+}
+
 /// `CopyPageMappingsBatchX` with one batch of one range.
 #[cfg(all(windows, test))]
-pub(crate) fn map_pages_for_test(this: This, destination: u64, kind: u32, start: u32, count: u32) -> HRESULT {
+pub(crate) fn map_pages_for_test(
+    this: This,
+    destination: u64,
+    kind: u32,
+    start: u32,
+    count: u32,
+    pool: u64,
+) -> HRESULT {
     let range = PageRange { kind, start, count };
     let batch = PageBatch { destination, count: 1, ranges: &raw const range };
-    copy_page_mappings(this, 1, &batch, 0, 0, 0)
+    copy_page_mappings(this, 1, &batch, pool, start + count, 0)
 }
 
 /// What ran held work: the title's submission, a queue's Signal or Wait, a
@@ -322,11 +343,105 @@ fn start_held_timer() {
     TIMER.call_once(|| {
         let _ = std::thread::Builder::new()
             .name("victory held work".into())
-            .spawn(|| loop {
-                std::thread::sleep(std::time::Duration::from_millis(2));
-                pump_held_if_free(Why::Timer);
+            .spawn(|| {
+                let tick = HeldTick::new();
+                loop {
+                    tick.wait();
+                    pump_held_if_free(Why::Timer);
+                }
             });
     });
+}
+
+/// The held-work timer's 2 ms tick. `std::thread::sleep` makes a waitable
+/// timer for every call and closes it after (on Windows, a high-resolution
+/// one): under Wine each of those is a wineserver round trip, about 500 a
+/// second, beside the title's own server calls (a profile of the prison
+/// cell on a 24 GB M5 Pro saw `NtCreateTimer` and `NtClose` from this loop
+/// at ~11 ms a frame). One periodic timer made once and waited on does the
+/// same with one wait a tick; `sleep` stays where it cannot be made.
+#[cfg(windows)]
+struct HeldTick(Option<windows_sys::Win32::Foundation::HANDLE>);
+
+#[cfg(windows)]
+impl HeldTick {
+    const MS: u32 = 2;
+
+    fn new() -> Self {
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, SetWaitableTimer, TIMER_ALL_ACCESS,
+        };
+        let make = |flags| {
+            // SAFETY: no name, default security; the handle is checked.
+            let t = unsafe { CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), flags, TIMER_ALL_ACCESS) };
+            (!t.is_null()).then_some(t)
+        };
+        let Some(timer) = make(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION).or_else(|| make(0)) else {
+            return Self(None);
+        };
+        // First due in one tick (relative, in 100 ns units), then every tick.
+        let due: i64 = -(i64::from(Self::MS) * 10_000);
+        // SAFETY: a timer handle of ours; no completion routine.
+        let set = unsafe { SetWaitableTimer(timer, &due, Self::MS as i32, None, std::ptr::null(), 0) };
+        if set == 0 {
+            // SAFETY: the handle made above, closed once.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(timer) };
+            return Self(None);
+        }
+        Self(Some(timer))
+    }
+
+    fn wait(&self) {
+        use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+        match self.0 {
+            // SAFETY: the periodic timer made in `new`, never closed (the
+            // thread runs for the process's life).
+            Some(timer) => unsafe {
+                WaitForSingleObject(timer, INFINITE);
+            },
+            None => std::thread::sleep(std::time::Duration::from_millis(u64::from(Self::MS))),
+        }
+    }
+}
+
+/// Runs an ordered queue piece in parts when a deferred CPU copy or
+/// footprint upload needs an earlier segment to land before preparation.
+#[cfg(windows)]
+fn for_each_copy_ordered_part(
+    segments: Vec<(std::sync::Arc<crate::host::HostList>, bool)>,
+    mut run: impl FnMut(Vec<(std::sync::Arc<crate::host::HostList>, bool)>),
+) {
+    let mut boundaries = Vec::new();
+    let mut checked = 0;
+    let mut pending_readback = false;
+    for (index, (list, _)) in segments.iter().enumerate() {
+        let (title_copy, footprint_upload, readback) = list.copy_ordering();
+        let title_boundary = title_copy
+            && index > 0
+            && segments[checked..index]
+                .iter()
+                .any(|(prior, _)| prior.needs_completion_before_title_copy());
+        let footprint_boundary = footprint_upload && pending_readback;
+        if title_boundary || footprint_boundary {
+            boundaries.push(index);
+            pending_readback = false;
+        }
+        if title_copy || footprint_boundary {
+            checked = index;
+        }
+        pending_readback |= readback;
+    }
+    if boundaries.is_empty() {
+        run(segments);
+        return;
+    }
+    let mut remaining = segments.into_iter();
+    let mut start = 0;
+    for end in boundaries {
+        run(remaining.by_ref().take(end - start).collect());
+        start = end;
+    }
+    run(remaining.collect());
 }
 
 /// Pumps all currently ready segments/signals from `HELD` while holding
@@ -382,7 +497,7 @@ fn pump_ready_under_drain(why: Why) -> bool {
                     &fence,
                     &will_write,
                     &can_join,
-                    coalesce_pieces(),
+                    coalesce_pieces() && !crate::host::async_compute_enabled(),
                 );
                 if item.is_none() && !held.is_empty() {
                     start_held_timer();
@@ -395,12 +510,13 @@ fn pump_ready_under_drain(why: Why) -> bool {
         };
         moved_any = true;
         match ready {
-            Ready::Action(act) => {
+            Ready::Action { queue, run } => {
                 // The queue's work before it is on the host GPU: land it
                 // (as the next preparation would), so its copy-back reaches
                 // memory as it was mapped, then act.
                 host.finish_flight_now();
-                act();
+                run();
+                held().finish_running(&[queue]);
             }
             Ready::Signal { fence, value } => {
                 if !crate::host::flight1_enabled()
@@ -425,17 +541,20 @@ fn pump_ready_under_drain(why: Why) -> bool {
                 coalesced_bop_total += coalesced_bop_waits;
                 hazard_splits_total += hazard_splits;
                 waited_all.extend(waited);
-                let barriers: Vec<bool> = segments.iter().map(|&(_, b)| b).collect();
-                let run_segments: Vec<std::sync::Arc<crate::host::HostList>> =
-                    segments.into_iter().map(|(s, _)| s).collect();
                 let at = std::time::Instant::now();
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::PumpExecutes, 1);
-                if crate::host::flight1_enabled() {
-                    host.execute_flight1(run_segments, barriers);
-                } else {
-                    host.execute_sync_segments(run_segments, barriers);
-                }
+                let use_async = crate::host::async_compute_enabled()
+                    && !queues.is_empty()
+                    && queues.iter().all(|&q| queue(q as This).kind == 2);
+                for_each_copy_ordered_part(segments, |part| {
+                    let (run_segments, barriers) = part.into_iter().unzip();
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::PumpExecutes, 1);
+                    if crate::host::flight1_enabled() {
+                        host.execute_flight1_on(run_segments, barriers, use_async);
+                    } else {
+                        host.execute_sync_segments(run_segments, barriers);
+                    }
+                });
                 for (fence, value) in signals {
                     if !crate::host::flight1_enabled()
                         || !host.attach_signal(fence as This, value, true)
@@ -526,8 +645,8 @@ pub(crate) fn before_sync() {
 enum Drain {
     /// PresentX waited for all queued work.
     Present,
-    /// A page mapping batch was done at once: its queue held nothing and no
-    /// host submission was in flight.
+    /// A page mapping batch was done at once: its queue held nothing, the
+    /// submission pump was idle, and no flight was in the air or landing.
     MappingAtOnce,
     /// A page mapping batch was queued behind its queue's work.
     MappingQueued,
@@ -558,9 +677,11 @@ fn note_sync(at: &'static std::panic::Location<'static>, waited: std::time::Dura
 }
 
 /// The frame report's line of what drained the queued work, per frame over
-/// `frames`: nothing unless something did.
+/// `frames`: nothing unless something did; before it, that of the presents
+/// queued instead ([`log_queued_presents`]).
 #[cfg(windows)]
 pub(crate) fn log_drains(frames: f64) {
+    log_queued_presents(frames);
     let [present, at_once, queued] = DRAINS.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
     let mut syncs = std::mem::take(&mut *SYNCS.lock().unwrap_or_else(|e| e.into_inner()));
     if present + at_once + queued == 0 && syncs.is_empty() {
@@ -794,8 +915,15 @@ pub(crate) fn pump_held_if_free(why: Why) {
 // shortcut: a safety valve against a wait nothing satisfies (a write we do
 // not make), which would hold the title's fences until its 30 s watchdog
 // ends the run; counted and logged, remove once runs show it never fires.
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 const VALVE: std::time::Duration = std::time::Duration::from_secs(10);
+/// Tests share one process and its held work, and a suite under load stalls
+/// a test's thread (or the held-work timer, on a lock a slow submission of
+/// another test holds) past ten seconds: a held segment then ran without the
+/// wait that orders it after another queue's write. No test depends on the
+/// valve (the `hold` tests give `force_older_than` a limit of their own).
+#[cfg(all(windows, test))]
+const VALVE: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// Whether ready segments across queues and chained bottom-of-pipe waits are
 /// coalesced into one host submission (`VICTORY_COALESCE_PIECES`, on by default
@@ -835,6 +963,17 @@ fn pump(held: &mut Holding, why: Why) {
     add_run(why, entered);
 }
 
+/// [`pump`], and then the per-submission dumps of a listed frame that the work
+/// it ran recorded, once its lock is free: a dump submits lists of its own, so
+/// it cannot run while the work it follows is held (#585).
+#[cfg(windows)]
+fn pump_then_dump(mut held: std::sync::MutexGuard<'static, Holding>, why: Why) {
+    pump(&mut held, why);
+    drop(held);
+    #[cfg(feature = "diagnostics")]
+    crate::capture::dump_pending();
+}
+
 #[cfg(windows)]
 fn pump_work(held: &mut Holding, why: Why) {
     if held.is_empty() {
@@ -865,18 +1004,17 @@ fn pump_work(held: &mut Holding, why: Why) {
     };
     let started = std::time::Instant::now();
     let mut ran = std::time::Duration::ZERO;
-    let mut run = |segments: Vec<(std::sync::Arc<crate::host::HostList>, bool)>| {
-        let lists: Vec<&crate::host::HostList> = segments.iter().map(|(s, _)| &**s).collect();
-        let barriers: Vec<bool> = segments.iter().map(|&(_, b)| b).collect();
+    let mut run = |segments| {
         let at = std::time::Instant::now();
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::PumpExecutes, 1);
-        host.execute_with_barriers(&lists, &barriers);
+        for_each_copy_ordered_part(segments, |part| {
+            let (lists, barriers): (Vec<_>, Vec<_>) =
+                part.iter().map(|(list, barrier)| (&**list, *barrier)).unzip();
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::PumpExecutes, 1);
+            host.execute_with_barriers(&lists, &barriers);
+            part.into_iter().for_each(|(list, _)| crate::list::recycle(list));
+        });
         ran += at.elapsed();
-        drop(lists);
-        segments
-            .into_iter()
-            .for_each(|(s, _)| crate::list::recycle(s));
     };
     let mut signal = |f: usize, value: u64| {
         crate::fence::set(f as This, value);
@@ -952,11 +1090,17 @@ fn account() -> std::sync::MutexGuard<'static, Account> {
 /// The frame line of held work: what waited, how long and what released it,
 /// and what is still held at the present, with the waits that do not hold.
 #[cfg(windows)]
-fn account_frame(frame: u64) {
+fn account_frame(frame: u64, drained: bool) {
     let (cuts, early) = crate::list::take_cuts();
     let (fence_waits, fence_waited) = crate::fence::take_waited();
     let a = std::mem::take(&mut *account());
-    let blocked = held().blocked(&read_value);
+    // A present queued behind its frame's work runs while the title queues
+    // the next frame's: what is held then was not held at the present.
+    let blocked = if drained {
+        held().blocked(&read_value)
+    } else {
+        Vec::new()
+    };
     if a.released.is_empty() && blocked.is_empty() && a.forced == 0 && a.unknown == 0 && a.mappings == 0 {
         return;
     }
@@ -1063,7 +1207,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
                 drop(held);
                 pump_unlocked(Why::Signal);
             } else {
-                pump(&mut held, Why::Signal);
+                pump_then_dump(held, Why::Signal);
             }
         } else if crate::host::flight1_enabled()
             && crate::host::host().is_some_and(|h| h.attach_signal(fence, value, false))
@@ -1080,7 +1224,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
                 drop(held);
                 pump_unlocked(Why::Signal);
             } else {
-                pump(&mut held, Why::Signal);
+                pump_then_dump(held, Why::Signal);
             }
         }
     }
@@ -1111,7 +1255,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             drop(held);
             pump_unlocked(Why::Wait);
         } else {
-            pump(&mut held, Why::Wait);
+            pump_then_dump(held, Why::Wait);
         }
     }
     #[cfg(not(windows))]
@@ -1188,7 +1332,7 @@ pub(crate) fn presented() -> u64 {
 /// same frame token is followed by a count of 1 to 16 and a list whose
 /// first entry is one of our resources. All reads there are checked.
 #[cfg(windows)]
-fn plane_resources(planes: u32, plane: *const Plane) -> Vec<Vec<This>> {
+fn plane_resources(planes: u32, plane: *const Plane) -> (Vec<Vec<This>>, bool) {
     let read_u64 = |at: usize| {
         let mut b = [0u8; 8];
         crate::host::read_into(at as *const u8, &mut b).then(|| u64::from_le_bytes(b))
@@ -1206,12 +1350,13 @@ fn plane_resources(planes: u32, plane: *const Plane) -> Vec<Vec<This>> {
     };
     let base = plane as usize;
     if planes == 0 || base == 0 {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let Some(first) = list(base) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let mut all = vec![first];
+    let mut sdr_alternate = false;
     if planes > 1
         && let Some(token) = read_u64(base)
         && let Some(stride) = (24..=256)
@@ -1224,8 +1369,55 @@ fn plane_resources(planes: u32, plane: *const Plane) -> Vec<Vec<This>> {
                 None => break,
             }
         }
+        // Microsoft's Xbox HDR10 sample submits two full versions of the
+        // same frame: the PQ/BT.2020 frame and a G22/BT.709 GameDVR frame.
+        // ColorSpace is at 0x28 only in the known layout. Keep selecting
+        // ordinary UI planes on layouts whose other fields are unknown.
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+        };
+        const COLOR_SPACE: usize = 0x28;
+        let space = |at| read_u64(at + COLOR_SPACE).map(|word| word as i32);
+        let full_view = |at, width, height| {
+            // Follow the sample's full source rectangle and default
+            // placement, scale, extension, and plane flags.
+            let bounds = |rect: usize| {
+                rect != 0
+                    && read_u64(rect) == Some(0)
+                    && rect.checked_add(8).and_then(read_u64)
+                        == Some(width | (u64::from(height) << 32))
+            };
+            read_u64(at + 0x18).is_some_and(|rect| bounds(rect as usize))
+                && read_u64(at + 0x20) == Some(0)
+                && read_u64(at + COLOR_SPACE).is_some_and(|flags| flags >> 32 == 0)
+                && read_u64(at + 0x30).is_some_and(|word| word as u32 == 0)
+                && read_u64(at + 0x38) == Some(0)
+                && read_u64(at + 0x40).is_some_and(|word| word as u32 == 0)
+        };
+        if planes == 2
+            && stride == size_of::<Plane>()
+            && let [hdr, sdr] = all.as_slice()
+            && let ([hdr], [sdr]) = (hdr.as_slice(), sdr.as_slice())
+            && hdr != sdr
+            && space(base) == Some(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020.0)
+            && space(base + stride) == Some(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709.0)
+            && crate::resource::allows_display(*hdr)
+            && crate::resource::allows_display(*sdr)
+            && let (Some((w, h, hdr_format)), Some((sw, sh, sdr_format))) = (
+                crate::resource::texture_kind(*hdr),
+                crate::resource::texture_kind(*sdr),
+            )
+        {
+            sdr_alternate = (w, h) == (sw, sh)
+                && w <= i32::MAX as u64
+                && h <= i32::MAX as u32
+                && matches!(hdr_format, 23..=25)
+                && matches!(sdr_format, 23..=25 | 27..=29 | 87 | 90 | 91)
+                && full_view(base, w, h)
+                && full_view(base + stride, w, h);
+        }
     }
-    all
+    (all, sdr_alternate)
 }
 
 /// Logs what the title presents whenever it changes: each plane's
@@ -1269,39 +1461,192 @@ fn log_planes(frame: u64, planes: u32, found: &[Vec<This>], shown: usize) {
 }
 
 /// The plane whose first resource is shown: `VICTORY_PRESENT_PLANE=<n>`
-/// (counted from 0) when that plane was found, else the first plane with a
-/// resource (#15: on Series S plane 0 is the scene, at the title's output
-/// size, and plane 1 the 3840x2160 UI drawn over it).
+/// (counted from 0) when that plane was found, else the supplied SDR
+/// alternate if present, else the first plane with a resource (#15:
+/// on Series S plane 0 is the scene and plane 1 the 3840x2160 UI).
 #[cfg(windows)]
-fn shown_plane(found: &[Vec<This>]) -> usize {
+fn shown_plane(found: &[Vec<This>], sdr_alternate: bool) -> (usize, Option<PresentSource>) {
     static PLANE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let want = *PLANE.get_or_init(|| {
         std::env::var("VICTORY_PRESENT_PLANE").ok().and_then(|v| v.parse().ok())
     });
-    let areas: Vec<u64> = found
-        .iter()
-        .map(|plane| {
-            plane.first().and_then(|&r| crate::resource::host_resource(r)).map_or(0, |t| {
-                // SAFETY: a live resource.
-                let d = unsafe { t.GetDesc() };
-                d.Width * u64::from(d.Height)
-            })
-        })
-        .collect();
-    pick_plane(want, &areas)
+    pick_plane(want, found.len(), sdr_alternate, |i| {
+        let &resource = found[i].first()?;
+        Some((resource, crate::resource::host_copy(resource)?))
+    })
 }
 
-/// The plane to show given an override and each plane's first resource
-/// area (0 when unknown): the override when in range, else the first plane
-/// with a known resource, else plane 0.
+#[cfg(windows)]
+type PresentSource = (This, std::sync::Arc<crate::resource::HostTexture>);
+
+/// Resolve an explicit selection as requested. Automatic selection tries
+/// SDR first for a paired alternate and falls back to an available picture.
 #[cfg(any(windows, test))]
-fn pick_plane(want: Option<usize>, areas: &[u64]) -> usize {
-    if let Some(w) = want
-        && w < areas.len()
-    {
-        return w;
+fn pick_plane<T>(
+    want: Option<usize>,
+    count: usize,
+    sdr_alternate: bool,
+    mut source: impl FnMut(usize) -> Option<T>,
+) -> (usize, Option<T>) {
+    if let Some(w) = want.filter(|&w| w < count) {
+        return (w, source(w));
     }
-    areas.iter().position(|&a| a > 0).unwrap_or(0)
+    let prefer_sdr = sdr_alternate && count > 1;
+    if prefer_sdr && let Some(sdr) = source(1) {
+        return (1, Some(sdr));
+    }
+    (0..count)
+        .filter(|&i| !prefer_sdr || i != 1)
+        .find_map(|i| source(i).map(|picture| (i, Some(picture))))
+        .unwrap_or((0, None))
+}
+
+/// Whether PresentX queues the present behind its frame's work for the
+/// submit worker instead of waiting for all queued work
+/// (`VICTORY_PRESENT_QUEUED=1`, with `VICTORY_ASYNC_SUBMIT=1`).
+#[cfg(windows)]
+fn present_queued() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = crate::switch::on("VICTORY_PRESENT_QUEUED");
+        let on = asked && crate::host::async_submit_enabled();
+        if on {
+            tracing::info!(
+                "presents queued behind their frame's work (VICTORY_PRESENT_QUEUED=1): PresentX returns at once and \
+                 victory-submit shows the frame once the work before it ran"
+            );
+        } else if asked {
+            tracing::warn!("VICTORY_PRESENT_QUEUED=1 needs VICTORY_ASYNC_SUBMIT=1: presents wait for the queued work");
+        }
+        on
+    })
+}
+
+/// Presents queued for the submit worker ([`queue_present_with`]): how many
+/// were queued and how many of them shown, and the condition the title's
+/// thread waits on for one to be shown.
+#[cfg(windows)]
+static PRESENTS: (std::sync::Mutex<[u64; 2]>, std::sync::Condvar) =
+    (std::sync::Mutex::new([0, 0]), std::sync::Condvar::new());
+
+/// Since the last frame report: presents queued, microseconds the title's
+/// thread waited for the one before to be shown, times it went on with that
+/// one still held behind waits, and microseconds from PresentX to shown.
+#[cfg(windows)]
+static QUEUED_PRESENTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Queues `show` on `queue` behind the work the queue holds: the submit
+/// worker runs it once everything before it on the queue went to the host
+/// GPU and landed ([`Item::Action`]), as PresentX is a queue operation on the
+/// console, and the title's thread goes on with its next frame meanwhile.
+/// First it waits for the presents queued before to be shown, so the title
+/// is at most a frame ahead of what is on the screen ([`wait_for_shown`]).
+#[cfg(windows)]
+fn queue_present_with(queue: This, show: impl FnOnce() + Send + 'static) {
+    let before = PRESENTS.0.lock().unwrap_or_else(|e| e.into_inner())[0];
+    wait_for_shown(before);
+    PRESENTS.0.lock().unwrap_or_else(|e| e.into_inner())[0] += 1;
+    QUEUED_PRESENTS[0].fetch_add(1, Ordering::Relaxed);
+    let queued_at = std::time::Instant::now();
+    held_for(Why::Present).push(
+        queue as usize,
+        Item::Action(Box::new(move || {
+            show();
+            QUEUED_PRESENTS[3].fetch_add(queued_at.elapsed().as_micros() as u64, Ordering::Relaxed);
+            PRESENTS.0.lock().unwrap_or_else(|e| e.into_inner())[1] += 1;
+            PRESENTS.1.notify_all();
+        })),
+    );
+    ensure_submit_worker();
+    wake_submit();
+}
+
+/// Waits until `count` queued presents have been shown, counting the time as
+/// the presents' wait for the queues ([`BLOCKED_US`]). A present can be held
+/// behind work that waits for something not done yet, such as a value the
+/// title writes after this returns: once the submit worker has been idle for
+/// a few of its timer's ticks, with nothing on the host GPU and the present
+/// still queued, the title goes on, as PresentX did when its queue held such
+/// work, and the present is shown when that work runs.
+#[cfg(windows)]
+fn wait_for_shown(count: u64) {
+    const TICK: std::time::Duration = std::time::Duration::from_millis(2);
+    const IDLE_TICKS: u32 = 3;
+    let started = std::time::Instant::now();
+    let mut idle = 0;
+    let shown = loop {
+        {
+            let presents = PRESENTS.0.lock().unwrap_or_else(|e| e.into_inner());
+            if presents[1] >= count {
+                break true;
+            }
+            let (presents, _) = PRESENTS
+                .1
+                .wait_timeout(presents, TICK)
+                .unwrap_or_else(|e| e.into_inner());
+            if presents[1] >= count {
+                break true;
+            }
+        }
+        idle = if submit_worker_idle() { idle + 1 } else { 0 };
+        if idle >= IDLE_TICKS {
+            break false;
+        }
+    };
+    let waited = started.elapsed().as_micros() as u64;
+    BLOCKED_US[Why::Present as usize][0].fetch_add(waited, Ordering::Relaxed);
+    QUEUED_PRESENTS[1].fetch_add(waited, Ordering::Relaxed);
+    if !shown {
+        QUEUED_PRESENTS[2].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether nothing runs queued work now: no thread pumps it, the submit
+/// worker is not woken, and no host submission is in the air.
+#[cfg(windows)]
+fn submit_worker_idle() -> bool {
+    let _drain = match SUBMIT_DRAIN.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+    };
+    !*SUBMIT_WORK.0.lock().unwrap_or_else(|e| e.into_inner())
+        && !crate::host::host().is_some_and(crate::host::Host::has_in_flight)
+}
+
+/// The frame report's line for [`QUEUED_PRESENTS`]: nothing unless presents
+/// were queued.
+#[cfg(windows)]
+fn log_queued_presents(frames: f64) {
+    let [queued, waited, went_on, latency] = QUEUED_PRESENTS
+        .each_ref()
+        .map(|a| a.swap(0, Ordering::Relaxed));
+    if queued == 0 {
+        return;
+    }
+    tracing::info!(
+        "presents queued behind their frame's work per frame: {:.1}; ms per frame the title's thread waited for the \
+         one before to be shown {:.1}, times it went on with that one held behind waits {went_on}; ms from PresentX \
+         to shown {:.1}",
+        queued as f64 / frames,
+        waited as f64 / 1e3 / frames,
+        latency as f64 / 1e3 / queued as f64,
+    );
+}
+
+/// [`queue_present_with`] for tests: queues `show` on `queue`.
+#[cfg(all(windows, test))]
+pub(crate) fn queue_present_for_test(queue: This, show: impl FnOnce() + Send + 'static) {
+    queue_present_with(queue, show);
+}
+
+/// [`wait_for_shown`] for tests: waits for the presents queued so far, and
+/// says whether they were shown (else the worker went idle with one held).
+#[cfg(all(windows, test))]
+pub(crate) fn wait_for_presents_for_test() -> bool {
+    let count = PRESENTS.0.lock().unwrap_or_else(|e| e.into_inner())[0];
+    wait_for_shown(count);
+    PRESENTS.0.lock().unwrap_or_else(|e| e.into_inner())[1] >= count
 }
 
 /// Shows the first resource of one plane in our window (the first plane
@@ -1310,7 +1655,7 @@ fn pick_plane(want: Option<usize>, areas: &[u64]) -> usize {
 /// shortcut: one plane, no scaling or placement, the source expected in
 /// the common state.
 extern "system" fn present(
-    _: This,
+    this: This,
     planes: u32,
     plane_parameters: *const Plane,
     _parameters: *const u8,
@@ -1318,6 +1663,34 @@ extern "system" fn present(
     // The title's own time starts when this returns (`TitleGap`).
     #[cfg(windows)]
     let _returning = PresentReturning;
+    #[cfg(feature = "diagnostics")]
+    crate::frame::presented();
+    // With `VICTORY_PRESENT_QUEUED=1`, after the first frame (whose present
+    // makes the swap chain on the title's thread): the planes are read now,
+    // as the title may reuse their description once this returns, and their
+    // resources held until shown, as it may release them.
+    #[cfg(windows)]
+    if present_queued() && FRAMES.load(Ordering::Relaxed) > 0 && crate::host::host().is_some() {
+        let (found, sdr_alternate) = plane_resources(planes, plane_parameters);
+        for &r in found.iter().flatten() {
+            object::add_ref(r);
+        }
+        let found: Vec<Vec<usize>> = found
+            .iter()
+            .map(|p| p.iter().map(|&r| r as usize).collect())
+            .collect();
+        queue_present_with(this, move || {
+            let found: Vec<Vec<This>> = found
+                .iter()
+                .map(|p| p.iter().map(|&r| r as This).collect())
+                .collect();
+            show(planes, &found, sdr_alternate, false);
+            for &r in found.iter().flatten() {
+                object::release_ref(r);
+            }
+        });
+        return S_OK;
+    }
     // What may run before the frame is shown does.
     // shortcut: PresentX does not wait behind work the queue still holds (it
     // shows the frame as far as it ran); the frame line names such work.
@@ -1330,13 +1703,83 @@ extern "system" fn present(
     }
     #[cfg(not(windows))]
     pump_held(Why::Present);
+    #[cfg(windows)]
+    let (found, sdr_alternate) = plane_resources(planes, plane_parameters);
+    #[cfg(not(windows))]
+    let (found, sdr_alternate): (Vec<Vec<This>>, bool) = {
+        let _ = (this, plane_parameters);
+        (Vec::new(), false)
+    };
+    show(planes, &found, sdr_alternate, true);
+    S_OK
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn present_planes_for_test(
+    resources: &[This],
+    spaces: &[u64],
+    queued: bool,
+    full_rect: bool,
+) {
+    assert_eq!(resources.len(), spaces.len());
+    let rectangles = [0_i32, 0, 16, 16];
+    let rect = if full_rect {
+        rectangles.as_ptr() as u64
+    } else {
+        0
+    };
+    let planes = resources
+        .iter()
+        .zip(spaces)
+        .map(|(texture, &space)| {
+            // Public Xbox HDR10 sample layout: one resource per plane, full
+            // source rectangle and ColorSpace at byte offset 0x28.
+            [
+                17_u64,
+                1,
+                std::ptr::from_ref(texture) as u64,
+                rect,
+                0,
+                space,
+                0,
+                0,
+                0,
+            ]
+        })
+        .collect::<Vec<_>>();
+    let queue = create_direct_for_test();
+    assert_eq!(
+        present(
+            queue,
+            resources.len() as u32,
+            planes.as_ptr().cast(),
+            std::ptr::null()
+        ),
+        S_OK
+    );
+    if queued {
+        assert!(
+            wait_for_presents_for_test(),
+            "queued GPU present did not complete"
+        );
+    }
+    object::release_ref(queue);
+}
+
+/// PresentX's work once the frame's work before it ran: counts the frame,
+/// and shows the first resource of the shown plane of `found` (each plane's
+/// resources, of the `planes` the title passed). Run on the title's thread
+/// once it `drained` the queued work, or else on the submit worker in its
+/// queue's order (`VICTORY_PRESENT_QUEUED=1`), where what queues hold then
+/// says nothing of the present and is not reported.
+fn show(planes: u32, found: &[Vec<This>], sdr_alternate: bool, drained: bool) {
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     #[cfg(windows)]
-    account_frame(frame);
+    account_frame(frame, drained);
+    #[cfg(not(windows))]
+    let _ = (planes, found, sdr_alternate, drained);
     #[cfg(windows)]
-    crate::shadow::trim_pool();
-    #[cfg(feature = "diagnostics")]
-    crate::frame::presented();
+    crate::shadow::trim_pools();
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
         #[cfg(windows)]
@@ -1367,9 +1810,21 @@ extern "system" fn present(
     }
     #[cfg(windows)]
     crate::hdr_probe::on_present(frame);
+    // Draws on the host so far, for the frame recorder's world frames
+    // (`VICTORY_RECORD_AT=w<n>`) and the benchmark: read where
+    // `capture::presented` reads them, so that both tell the same frame as
+    // the world's first.
+    #[cfg(windows)]
+    let drawn = crate::draw::drawn();
+    #[cfg(not(windows))]
+    let drawn = 0;
     #[cfg(all(windows, feature = "diagnostics"))]
     {
         crate::capture::presented(frame);
+        // A listed frame's submission whose work a Signal, a Wait, the submit
+        // worker or this present ran holds its dumps back; they go before the
+        // frame's own.
+        crate::capture::dump_pending();
         if crate::capture::listed(frame) || crate::capture::has_targets() {
             crate::capture::dump_targets(frame);
         }
@@ -1379,23 +1834,22 @@ extern "system" fn present(
     #[cfg(not(windows))]
     let black_frame = false;
     #[cfg(windows)]
-    let found = plane_resources(planes, plane_parameters);
+    let (shown, picture) = shown_plane(found, sdr_alternate);
     #[cfg(windows)]
-    let shown = shown_plane(&found);
+    log_planes(frame, planes, found, shown);
     #[cfg(windows)]
-    log_planes(frame, planes, &found, shown);
-    #[cfg(windows)]
-    if let Some(&resource) = found.get(shown).and_then(|p| p.first())
-        && let Some(texture) = crate::resource::host_resource(resource)
+    if let Some((resource, picture)) = picture
         && let Some(host) = crate::host::host()
     {
-
+        use std::sync::atomic::Ordering::Relaxed;
+        let texture = picture.texture.clone();
         const COPY_SOURCE: u32 = 0x800;
-        let state = crate::resource::host_transition(resource, COPY_SOURCE)
-            .map_or(COPY_SOURCE, |(_, before)| before);
+        // Use the state of the copy we selected, even if eviction replaces
+        // the title resource's cached copy before it is presented.
+        let state = picture.state.swap(COPY_SOURCE, Relaxed);
         // The other plane's first resource, blended over the picture unless
         // `VICTORY_PRESENT_COMPOSITE=0` (#15: the 4K UI on Series S).
-        let other = (found.len() == 2)
+        let other = (found.len() == 2 && !sdr_alternate)
             .then(|| found[1 - shown].first().copied())
             .flatten()
             .filter(|&o| o != resource && crate::composite::wanted())
@@ -1404,25 +1858,23 @@ extern "system" fn present(
             crate::resource::host_transition(*o, COPY_SOURCE).map_or(COPY_SOURCE, |(_, before)| before)
         });
         let overlay = other.as_ref().zip(overlay_state).map(|((_, t), s)| (t, s));
-        let shown = host.present(&texture, state, overlay, frame);
+        let shown = crate::backend::HostPresent::present(host, &texture, state, overlay, frame);
         black_frame = shown.unwrap_or(false);
         if let Some(((o, _), s)) = other.as_ref().zip(overlay_state) {
             crate::resource::host_transition(*o, s);
         }
-        crate::resource::host_transition(resource, state);
+        picture.state.store(state, Relaxed);
+        // The frame recorder's end of a frame (`VICTORY_RECORD`): the picture
+        // is in `state` again.
+        crate::replay::record::present(frame, Some((&texture, state)), drawn);
         #[cfg(feature = "diagnostics")]
         blinks(frame, resource, state, shown);
         #[cfg(not(feature = "diagnostics"))]
         let _ = shown;
+    } else {
+        crate::replay::record::present(frame, None, drawn);
     }
-    #[cfg(not(windows))]
-    let _ = (planes, plane_parameters);
-    #[cfg(windows)]
-    let drawn = crate::draw::drawn();
-    #[cfg(not(windows))]
-    let drawn = 0;
     crate::bench::on_present(drawn, black_frame);
-    S_OK
 }
 /// Diagnostics: logs a presented frame that is black after one that was
 /// not, with what was presented and how many draws ran since.
@@ -1487,12 +1939,10 @@ const PAGE: u64 = 64 << 10;
 /// one constant page or of unmapped pages).
 ///
 /// On the console the batch is a queue operation, in the queue's order.
-/// With `VICTORY_ASYNC_SUBMIT=1` or `VICTORY_FLIGHT1=1` it is: while the
-/// queue holds work or a host submission is in flight, the batch is queued
-/// as an [`Item::Action`] (the submit worker lands the flight, maps, then
-/// prepares the queue's later work) and the title's thread goes on; else it
-/// is done at once. (It drained all queued work before: 124-182 ms of a
-/// 428 ms frame on the title's thread.)
+/// With `VICTORY_ASYNC_SUBMIT=1` or `VICTORY_FLIGHT1=1` it is: the batch
+/// runs at once if its queue and the submission pump are idle and no
+/// flight is in progress. Otherwise it is queued as an [`Item::Action`]
+/// (the pump lands the flight, maps, then prepares the queue's later work).
 ///
 /// shortcut: otherwise done at once, ahead of work the queue still holds
 /// (counted in the frame line).
@@ -1527,19 +1977,36 @@ extern "system" fn copy_page_mappings(
     };
     #[cfg(windows)]
     {
-        let queued = crate::host::async_submit_enabled() || crate::host::flight1_enabled();
-        let mut held = if queued { held_for(Why::Sync) } else { held() };
-        if queued
-            && (held.holds_work(this as usize)
-                || crate::host::host().is_some_and(crate::host::Host::has_in_flight))
+        let async_submit = crate::host::async_submit_enabled();
+        let queue = this as usize;
+        if (async_submit || crate::host::flight1_enabled())
+            && let Some(host) = crate::host::host()
         {
-            held.push(
-                this as usize,
+            // A pump can be preparing work even when there is no flight in
+            // the air. Hold SUBMIT_DRAIN across the immediate mapping and
+            // reserve this queue so its signals cannot pass the mapping.
+            let drain = match SUBMIT_DRAIN.try_lock() {
+                Ok(guard) => Some(guard),
+                Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => None,
+            };
+            let mut queues = held_for(Why::Sync);
+            if drain.is_some() && !host.has_in_flight() && queues.start_if_idle(queue) {
+                drop(queues);
+                let _on = OnSubmit::enter();
+                note_drain(Drain::MappingAtOnce);
+                map_pages(map, &batches, pool, pool_pages);
+                held().finish_running(&[queue]);
+                return S_OK;
+            }
+            queues.push(
+                queue,
                 Item::Action(Box::new(move || map_pages(map, &batches, pool, pool_pages))),
             );
-            drop(held);
+            drop(queues);
+            drop(drain);
             note_drain(Drain::MappingQueued);
-            if crate::host::async_submit_enabled() {
+            if async_submit {
                 ensure_submit_worker();
                 wake_submit();
             } else {
@@ -1547,12 +2014,8 @@ extern "system" fn copy_page_mappings(
             }
             return S_OK;
         }
-        if held.holds_work(this as usize) {
+        if held().holds_work(queue) {
             account().mappings += 1;
-        }
-        drop(held);
-        if queued {
-            note_drain(Drain::MappingAtOnce);
         }
     }
     #[cfg(not(windows))]
@@ -1695,22 +2158,31 @@ mod tests {
     }
 
     /// Which plane gets shown: the one `VICTORY_PRESENT_PLANE` names when
-    /// it names one, else the first plane with a known resource. It only
-    /// weighs the areas it is handed, so it runs on every host.
+    /// it names one, else the alternate or first available resource.
     #[test]
     fn the_first_plane_is_shown_unless_one_is_named() {
-        // Series S: the 1080p scene, then the 4K UI that goes over it.
-        let series_s = [1920 * 1080, 3840 * 2160];
-        assert_eq!(pick_plane(None, &series_s), 0);
-        assert_eq!(pick_plane(Some(1), &series_s), 1);
-        // An override past the planes found falls back to the first.
-        assert_eq!(pick_plane(Some(5), &series_s), 0);
-        // A first plane whose resource is not known yet is passed over.
-        assert_eq!(pick_plane(None, &[0, 3840 * 2160]), 1);
-        // Series X: one plane. Unknown sizes keep the first.
-        assert_eq!(pick_plane(None, &[3840 * 2160]), 0);
-        assert_eq!(pick_plane(None, &[0, 0]), 0);
-        assert_eq!(pick_plane(None, &[]), 0);
+        let choose = |want, sources: &[Option<u32>], alternate| {
+            pick_plane(want, sources.len(), alternate, |i| sources[i])
+        };
+        let scene_and_ui = [Some(2), Some(4)];
+        assert_eq!(choose(None, &scene_and_ui, false), (0, Some(2)));
+        assert_eq!(choose(Some(1), &scene_and_ui, false), (1, Some(4)));
+        assert_eq!(choose(Some(5), &scene_and_ui, false), (0, Some(2)));
+        assert_eq!(choose(None, &[None, Some(4)], false), (1, Some(4)));
+        assert_eq!(choose(None, &[Some(4)], false), (0, Some(4)));
+        assert_eq!(choose(None, &[None, None], false), (0, None));
+        assert_eq!(choose(None, &[], false), (0, None));
+        assert_eq!(choose(None, &scene_and_ui, true), (1, Some(4)));
+        assert_eq!(choose(Some(0), &scene_and_ui, true), (0, Some(2)));
+
+        let mut calls = Vec::new();
+        let fallback = pick_plane(None, 2, true, |i| {
+            calls.push(i);
+            [Some(2), None][i]
+        });
+        assert_eq!(fallback, (0, Some(2)));
+        assert_eq!(calls, [1, 0]);
+        assert_eq!(choose(Some(1), &[Some(2), None], true), (1, None));
     }
 
     /// Two planes 64 bytes apart (as a longer plane description would
@@ -1741,11 +2213,11 @@ mod tests {
         planes[9] = 1;
         planes[10] = list_b.as_ptr() as u64;
         let found = plane_resources(2, planes.as_ptr().cast());
-        assert_eq!(found, vec![vec![a], vec![b]]);
+        assert_eq!(found, (vec![vec![a], vec![b]], false));
         // The second plane names a list of something that is not ours.
         let bogus = Box::new([planes.as_ptr() as This]);
         planes[10] = bogus.as_ptr() as u64;
-        assert_eq!(plane_resources(2, planes.as_ptr().cast()), vec![vec![a]]);
+        assert_eq!(plane_resources(2, planes.as_ptr().cast()), (vec![vec![a]], false));
     }
 
     /// Where a queue's signal is: newer layouts have it two slots later.
@@ -1763,6 +2235,11 @@ mod tests {
 
     #[test]
     fn queue_signals_complete_at_once() {
+        // Signals complete at once only without `VICTORY_ASYNC_SUBMIT` and
+        // `VICTORY_FLIGHT1`: the mode lock keeps a test that switches them on
+        // from running meanwhile.
+        #[cfg(windows)]
+        let _mode = crate::host::ModeGuard::new(false, false);
         let null = std::ptr::null();
         let desc = QueueDesc {
             kind: 0,

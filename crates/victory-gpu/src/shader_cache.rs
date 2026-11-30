@@ -51,6 +51,13 @@ pub fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+/// What tells one set of translations from another ([`build`]). The warming
+/// of host pipelines keeps it beside them, so that a change of the
+/// translator makes the warmed ones stale.
+pub(crate) fn translation() -> [u8; 32] {
+    *build()
+}
+
 /// What a translation depends on besides its container: the translator
 /// (`victory_shader::SOURCE_HASH`: its sources, manifest, the lock file and
 /// the compiler), the entry's encoding (this file's text) and the
@@ -81,6 +88,11 @@ fn build() -> &'static [u8; 32] {
 /// (made here if it is not yet: the cache belongs to the GPU it was filled
 /// on, as the pipeline library does); none without one.
 fn host_wave32() -> bool {
+    #[cfg(test)]
+    if std::env::var_os("VICTORY_TEST_CPU_SHADER_TRANSLATION").is_some() {
+        // The isolated linked-cache fixture translates without opening a D3D12 device.
+        return false;
+    }
     crate::host::host().is_some_and(crate::backend::HostGpu::wave32)
 }
 
@@ -139,6 +151,23 @@ fn atomic_umax() -> bool {
     })
 }
 
+/// Whether a compute or mesh program's glc-clear 64-bit min or max runs
+/// without its lock (`victory_shader::emit::Options::racy_minmax`):
+/// `VICTORY_ATOMIC_RACY=1`, opt-in. On an M1 Max the hair visibility pass
+/// (`CS_VisHair`) costs ~158 ms of a ~517 ms GPU frame (leaving the pass
+/// out), and without the locks the frame took ~29 ms less GPU
+/// (docs/m1-max.md, 2026-11-27). Only with [`atomic_locks`].
+fn racy_minmax() -> bool {
+    static RACY: OnceLock<bool> = OnceLock::new();
+    *RACY.get_or_init(|| {
+        let on = atomic_locks() && crate::switch::on("VICTORY_ATOMIC_RACY");
+        if on {
+            tracing::info!("VICTORY_ATOMIC_RACY=1: compute programs' 64-bit min/max without locks");
+        }
+        on
+    })
+}
+
 /// The rounds, given whether the locks are on and
 /// `VICTORY_ATOMIC_LOCK_ROUNDS`: on with the locks unless it is `0`.
 fn rounds_on(locks: bool, var: Option<&str>) -> bool {
@@ -178,6 +207,13 @@ pub fn narrow_waves() -> bool {
 fn halves_rendezvous() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_HALVES_RENDEZVOUS").as_deref() != Ok("0"))
+}
+
+/// `VICTORY_HALVES_FIRST_MEET=1`: first-lane reads in divergent code meet
+/// between the halves too (`victory_shader::emit::Options::halves_first_meet`).
+fn halves_first_meet() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_HALVES_FIRST_MEET"))
 }
 
 /// Whether 64-thread wave64 shaders keep only the per-lane translation.
@@ -273,12 +309,15 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     let narrow = options.narrow_waves;
     let rounds = locks && options.atomic_lock_rounds;
     let umax = rounds && options.atomic_umax;
+    let racy = locks && options.racy_minmax;
     let uav_level0 = options.uav_size_level0;
     let no_literal = options.host_wave32 && options.disable_literal_halves;
     // Only where programs run in halves does the rendezvous change them.
     let apart = options.host_wave32 && !options.halves_rendezvous;
     let cap_barriers = victory_shader::emit::cap_barriers_refused();
+    let root_bounds = victory_shader::emit::root_bounds();
     let limits = options.thread_limits;
+    let first_meet = options.host_wave32 && options.halves_rendezvous && options.halves_first_meet;
     if !locks
         && !bias
         && !narrow
@@ -286,11 +325,13 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         && !uav_level0
         && !apart
         && !cap_barriers
+        && !root_bounds
         && !limits
+        && !first_meet
     {
         return build();
     }
-    static BUILDS: [OnceLock<[u8; 32]>; 1024] = [const { OnceLock::new() }; 1024];
+    static BUILDS: [OnceLock<[u8; 32]>; 8192] = [const { OnceLock::new() }; 8192];
     let n = usize::from(locks)
         | usize::from(bias) << 1
         | usize::from(narrow) << 2
@@ -300,7 +341,10 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         | usize::from(uav_level0) << 6
         | usize::from(apart) << 7
         | usize::from(cap_barriers) << 8
-        | usize::from(limits) << 9;
+        | usize::from(limits) << 9
+        | usize::from(racy) << 10
+        | usize::from(first_meet) << 11
+        | usize::from(root_bounds) << 12;
     BUILDS[n].get_or_init(|| {
         let mut h = blake3::Hasher::new();
         h.update(build());
@@ -312,6 +356,9 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         }
         if umax {
             h.update(b"atomic umax");
+        }
+        if racy {
+            h.update(b"racy minmax");
         }
         if bias {
             h.update(b"bias as gradients");
@@ -328,11 +375,17 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         if apart {
             h.update(b"no halves rendezvous");
         }
+        if first_meet {
+            h.update(b"halves first-lane meets");
+        }
         if cap_barriers {
             h.update(b"cap barriers refused");
         }
         if limits {
             h.update(b"thread limits");
+        }
+        if root_bounds {
+            h.update(b"root view bounds");
         }
         *h.finalize().as_bytes()
     })
@@ -349,6 +402,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         atomic_locks: atomic_locks(),
         atomic_lock_rounds: atomic_lock_rounds(),
         atomic_umax: atomic_umax(),
+        racy_minmax: racy_minmax(),
         bias_as_gradients: bias_as_gradients(),
         host_wave32: host_wave32(),
         narrow_waves: narrow_waves(),
@@ -356,6 +410,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         per_vertex_center: false,
         uav_size_level0: uav_size_level0(),
         halves_rendezvous: halves_rendezvous(),
+        halves_first_meet: halves_first_meet(),
         // Only for the pipelines a dispatch counted in threads needs it
         // for (`crate::pipeline::thread_limited`).
         thread_limits: false,
@@ -366,6 +421,84 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
 /// there is one, and whether it came from there.
 pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
     host_shader_with(container, runtime_options())
+}
+
+/// Whether a refusal may hide a first-lane read in divergent code, the one
+/// thing [`Options::halves_first_meet`] changes
+/// (`victory_shader::emit::lower::halves::FIRST_ACROSS`): the reason names
+/// one, or it is the whole-wave form's own (`lower::retry`), tried after the
+/// form that splits the halves refused, whose own reason it replaces. A
+/// reason that names a lane mask or a reduction is left alone: the meet form
+/// does not change those.
+fn first_lane_may_meet(why: &str) -> bool {
+    why.contains("a first-lane read of a value that may differ between 32-lane halves")
+        || why.contains("literal wave64 halves")
+}
+
+/// Whether the fallback tries again at all: on, unless
+/// `VICTORY_HALVES_FIRST_MEET=0` turns it off (the switch's own `1` makes
+/// every translation meet from the first attempt, in [`halves_first_meet`]).
+fn meeting_first_lanes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_HALVES_FIRST_MEET").as_deref() != Ok("0"))
+}
+
+/// [`host_shader`] and, where that refuses a wave64 program for a first-lane
+/// read in divergent code, the translation of its first-lane reads meeting
+/// between the halves ([`Options::halves_first_meet`]).
+///
+/// A program that refuses has no host pipeline, and every draw and every
+/// `ExecuteIndirect` that names its pipeline is dropped whole
+/// (`crate::pipeline::host_pipeline`, [`crate::draw`], [`crate::list`]); the
+/// mac fork (`VIctory-macOS-64bitmango`) translated such programs instead
+/// (kept at the console's wave size where it could not halve them), so its
+/// pipelines exist and their executions run. The meet form lays the two
+/// halves' first-lane reads out on group-shared memory as a lane mask's
+/// ballot already is (`victory_shader::emit::lower::meet`), with the
+/// console's first active lane: the lower half's first lane there, else the
+/// upper half's. A program whose halves still cannot meet refuses as
+/// before, and its draws stay dropped.
+pub fn host_shader_meeting_first_lanes(container: &[u8]) -> (Result<HostShader, String>, bool) {
+    let (first, cached) = host_shader(container);
+    let Err(why) = &first else {
+        return (first, cached);
+    };
+    if !first_lane_may_meet(why) {
+        return (first, cached);
+    }
+    if !meeting_first_lanes() {
+        return (first, cached);
+    }
+    let mut options = runtime_options();
+    // Elsewhere the first translation already is the meet form, or a
+    // program is not split into halves at all.
+    if options.halves_first_meet || !options.host_wave32 || !options.halves_rendezvous {
+        return (first, cached);
+    }
+    options.halves_first_meet = true;
+    let (meeting, cached_meeting) = host_shader_with(container, options);
+    let Ok(meeting) = meeting else {
+        return (first, cached);
+    };
+    // Once per program: the run's log says which ones now run.
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let hash = blake3::hash(container).to_hex()[..16].to_owned();
+    let first_time = {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if said.contains(&hash) {
+            false
+        } else {
+            said.push(hash.clone());
+            true
+        }
+    };
+    if first_time {
+        tracing::info!(
+            hash,
+            "a first-lane read in divergent code meets between the halves: the program runs"
+        );
+    }
+    (Ok(meeting), cached_meeting)
 }
 
 /// [`host_shader`] made as `options` say (cached under their own key).
@@ -821,7 +954,66 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
 
 #[cfg(test)]
 mod tests {
+    /// Probe, by hand: translates every container in
+    /// `VICTORY_PROBE_SHADERS` (a folder of `<hash>.bin` files from the
+    /// cache's `shader-containers`) with the run's options and prints why
+    /// each fails.
+    #[test]
+    #[ignore = "a probe over shaders copied by hand"]
+    fn probe_translate_folder() {
+        let Some(dir) = std::env::var_os("VICTORY_PROBE_SHADERS") else {
+            return;
+        };
+        let mut paths: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        paths.sort();
+        for p in paths {
+            let bytes = std::fs::read(&p).unwrap();
+            let name = p.file_name().unwrap().to_string_lossy()[..16].to_owned();
+            match victory_shader::emit::translate_with(&bytes, runtime_options()) {
+                Ok(_) => println!("probe {name}: translates"),
+                Err(e) => println!("probe {name}: {e}"),
+            }
+        }
+    }
+
     use super::*;
+
+    /// A first-lane read refused in divergent code is tried again with the
+    /// halves meeting, and so is a refusal of the whole-wave form it fell
+    /// back to (which hides the halves form's reason); a lane mask or a
+    /// reduction, where the meet form changes nothing, is not.
+    #[test]
+    fn only_a_refusal_a_first_lane_read_may_cause_is_translated_again() {
+        assert!(first_lane_may_meet(
+            "GFX10 code at 0x1388: a first-lane read of a value that may differ between 32-lane \
+             halves (wave64 on a 32-lane host) is not supported"
+        ));
+        assert!(first_lane_may_meet(
+            "GFX10 code at 0x0: a resource waterfall in literal wave64 halves is not supported"
+        ));
+        assert!(!first_lane_may_meet(
+            "GFX10 code at 0x2c4c: a lane mask read as data (wave64 on a 32-lane host) is not \
+             supported"
+        ));
+        assert!(!first_lane_may_meet(
+            "GFX10 code at 0x808: a wave reduction over both 32-lane halves (wave64 on a 32-lane \
+             host) is not supported"
+        ));
+    }
+
+    /// A container that is not a shader refuses as without the fallback: no
+    /// second translation, the same reason.
+    #[test]
+    fn a_container_that_is_not_a_shader_refuses_as_before() {
+        let (first, _) = host_shader(b"not a shader container");
+        let (meeting, _) = host_shader_meeting_first_lanes(b"not a shader container");
+        assert!(first.is_err() && meeting.is_err());
+        assert_eq!(format!("{:?}", first.err()), format!("{:?}", meeting.err()));
+    }
 
     /// The rounds are on wherever the locks are, `VICTORY_ATOMIC_LOCK_ROUNDS=0`
     /// turns them off, and without the locks there are none (#240).
@@ -861,6 +1053,23 @@ mod tests {
         };
         assert_eq!(translation_build(plain), build());
         assert_ne!(translation_build(level0), build());
+    }
+
+    /// First-lane meets between the halves (`VICTORY_HALVES_FIRST_MEET`)
+    /// have cache entries of their own, also when no other workaround is on.
+    #[test]
+    fn the_first_meet_switch_keys_the_cache() {
+        let plain = victory_shader::emit::Options {
+            host_wave32: true,
+            halves_rendezvous: true,
+            ..Default::default()
+        };
+        let meet = victory_shader::emit::Options {
+            halves_first_meet: true,
+            ..plain
+        };
+        assert_eq!(translation_build(plain), build());
+        assert_ne!(translation_build(meet), build());
     }
 
     #[test]

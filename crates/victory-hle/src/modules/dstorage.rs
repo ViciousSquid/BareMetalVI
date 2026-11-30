@@ -48,6 +48,11 @@ type Out = *mut *mut c_void;
 static FACTORY_OBJECT: Object = Object::new("dstorage factory", &FACTORY_VTABLE);
 
 pub extern "system" fn DStorageGetFactory(iid: *const Guid, out: Out) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: checked non-null; the title passes room for a pointer.
+    unsafe { out.write(std::ptr::null_mut()) };
     // SAFETY: the title passes a GUID (null tolerated).
     match unsafe { iid.as_ref() } {
         Some(&iid) if iid == FACTORY => {
@@ -716,7 +721,7 @@ struct Lane {
     unsubmitted: Vec<Command>,
     /// Left out when the queue submitted itself, until the title's Submit:
     /// reads into physical pages and the status entries behind them.
-    held: Vec<Command>,
+    held: Vec<(u64, Command)>,
     /// Submitted, by sequence number: reads not started, status entries
     /// not written, reads running, and failures not yet reported.
     reads: VecDeque<(u64, Request)>,
@@ -928,6 +933,7 @@ impl Lanes {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    let mut input = Vec::new();
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
@@ -939,7 +945,7 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         let started = std::time::Instant::now();
-        let result = execute(&job.request);
+        let result = execute(&job.request, &mut input);
         lanes = scheduler.lock();
         lanes.finish(&job, result);
         lanes.count(&job, started);
@@ -1112,7 +1118,7 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let explicit = by != By::Auto;
-        let mut commands = if explicit {
+        let commands = if explicit {
             std::mem::take(&mut lane.held)
         } else {
             Vec::new()
@@ -1130,9 +1136,17 @@ impl Lanes {
                 "dstorage: reads held for a Submit start"
             );
         }
-        commands.append(&mut lane.unsubmitted);
+        let reorder_reads = !commands.is_empty() && !lane.reads.is_empty();
+        // A late release only applies to commands the queue already submitted.
+        // New page lists can still name pages the title has not picked.
+        let new_count = if by == By::Late { 0 } else { lane.unsubmitted.len() };
+        let new = lane.unsubmitted.drain(..new_count).map(|command| {
+            let seq = self.next_seq;
+            self.next_seq += 1;
+            (seq, command)
+        });
         let hold_page_reads = by == By::Auto && hold_delay() > std::time::Duration::ZERO;
-        for command in commands {
+        for (seq, command) in commands.into_iter().chain(new) {
             let hold = hold_page_reads
                 && match &command {
                     Command::Read(r) => r.options & PAGE_DESTINATION != 0,
@@ -1140,15 +1154,19 @@ impl Lanes {
                 };
             if hold {
                 lane.held_since.get_or_insert_with(std::time::Instant::now);
-                lane.held.push(command);
+                // Keep the original sequence even if later reads can run now.
+                lane.held.push((seq, command));
                 continue;
             }
-            let seq = self.next_seq;
-            self.next_seq += 1;
             match command {
                 Command::Read(request) => lane.reads.push_back((seq, request)),
                 Command::Status(status) => lane.statuses.push_back((seq, status)),
             }
+        }
+        // Released page reads can be older than the ready reads they join.
+        // Statuses already stay ordered because every later status was held.
+        if reorder_reads {
+            lane.reads.make_contiguous().sort_unstable_by_key(|(seq, _)| *seq);
         }
         lane.flush();
         lane.note_batch();
@@ -1207,6 +1225,10 @@ impl Lane {
             let Some((_, status)) = self.statuses.pop_front() else {
                 return;
             };
+            if status.event != 0 {
+                set_event(status.event);
+                continue;
+            }
             let later = self.failures.split_off(&seq);
             let first = std::mem::replace(&mut self.failures, later)
                 .into_values()
@@ -1218,16 +1240,22 @@ impl Lane {
     }
 }
 
-/// Staging bytes a request holds while it runs: what it buffers between
-/// the file and the destination. Raw reads go straight to their
-/// destination, memory sources need none (as on the console).
+/// Bytes reserved for a file input and for the intermediate decoded by
+/// zlib before BCPack. Both buffers coexist during the inflation step.
 fn staging_bytes(request: &Request) -> u64 {
-    let buffered = request.options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
+    let options = request.options;
+    let buffered = options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
+    let input = if buffered && options & MEMORY_SOURCE == 0 {
         u64::from(request.source_size)
     } else {
         0
-    }
+    };
+    let intermediate = if options & ZLIB != 0 && options & BCPACK != 0 {
+        u64::from(request.intermediate_size)
+    } else {
+        0
+    };
+    input + intermediate
 }
 
 /// Ends a queue: what was not started is dropped, and this waits for the
@@ -1332,15 +1360,23 @@ fn hold_delay() -> std::time::Duration {
     })
 }
 
-/// A status entry to write, holding a reference on its array.
+/// A status entry to write, holding a reference on its array, or an event
+/// to set ([`enqueue_set_event`]).
 struct Status {
+    /// Null for an event.
     array: Array,
     index: u32,
+    /// An event handle the title passed to `EnqueueSetEvent` (0: a status
+    /// entry). It is set, not written, and carries no result, so the
+    /// failures before it stay for the next status entry.
+    event: usize,
 }
 
 impl Drop for Status {
     fn drop(&mut self) {
-        release(self.array);
+        if !self.array.is_null() {
+            release(self.array);
+        }
     }
 }
 
@@ -1370,7 +1406,45 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     };
     entry.store(E_PENDING, Ordering::Release);
     add_ref_instance(array);
-    queue(this, Command::Status(Status { array, index }));
+    queue(
+        this,
+        Command::Status(Status {
+            array,
+            index,
+            event: 0,
+        }),
+    );
+}
+
+/// Slot 12 of `IDStorageQueueX1`, the interface the title asks for: the
+/// event is set once every request enqueued before it has finished, as a
+/// status entry is written. Blocks while the queue is full, as the other
+/// enqueues do.
+extern "system" fn enqueue_set_event(this: QueueRef, event: usize) {
+    if event == 0 {
+        tracing::warn!("dstorage: EnqueueSetEvent without an event");
+        return;
+    }
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| {
+        tracing::info!("dstorage: the title calls EnqueueSetEvent (IDStorageQueueX1 slot 12)")
+    });
+    queue(
+        this,
+        Command::Status(Status {
+            array: std::ptr::null_mut(),
+            index: 0,
+            event,
+        }),
+    );
+}
+
+fn set_event(event: usize) {
+    use windows_sys::Win32::System::Threading::SetEvent;
+    // SAFETY: a handle the title passed for this; a stale one only fails.
+    if unsafe { SetEvent(event as windows_sys::Win32::Foundation::HANDLE) } == 0 {
+        tracing::warn!(event, "dstorage: an EnqueueSetEvent event could not be set");
+    }
 }
 
 /// Adds a command to the queue; blocks while the queue is full, and
@@ -1456,7 +1530,7 @@ extern "system" fn close(this: QueueRef) {
 }
 
 /// Reads, inflates and/or unpacks, and writes one request.
-fn execute(request: &Request) -> Result<(), HRESULT> {
+fn execute(request: &Request, input: &mut Vec<u8>) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1493,7 +1567,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     } else {
         None
     };
-    let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
+    let source = read_source(request, input).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
@@ -1591,12 +1665,23 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source<'a>(request: &Request, input: &'a mut Vec<u8>) -> Result<Cow<'a, [u8]>, HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Cow::Borrowed(bytes));
+    }
+    // Bound retained scratch per worker. Larger requests keep their existing
+    // temporary allocation and release it before the worker takes another job.
+    const KEEP: usize = 512 * 1024;
+    if size <= KEEP {
+        if size > input.capacity() {
+            input.reserve_exact(size - input.len());
+        }
+        input.resize(size, 0);
+        read_into(request, input)?;
+        return Ok(Cow::Borrowed(input));
     }
     let mut bytes = vec![0; size];
     read_into(request, &mut bytes)?;
@@ -1737,19 +1822,24 @@ static LATE_LISTS: AtomicU32 = AtomicU32::new(0);
 
 /// Slots by the 2020 order, which the argument shapes at Grand Theft Auto
 /// VI's call sites match (0x18, 0x20, 0x30 and 0x40 are called).
-static QUEUE_VTABLE: Methods<12> = Methods([
+/// The title asks for `IDStorageQueueX1` (`3c02cb0c-...`), which adds slot
+/// 12; X2 adds 13. With 12 slots a call to either jumped through whatever
+/// lay past the table.
+static QUEUE_VTABLE: Methods<14> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<Queue> as *const (),
     release::<Queue> as *const (),
-    enqueue_request as *const (), // 0x18
-    enqueue_status as *const (),  // 0x20
-    missing::<5> as *const (),    // 0x28 (2020: fence signal)
-    submit as *const (),          // 0x30
-    missing::<7> as *const (),    // 0x38 (2020: cancel by tag)
-    close as *const (),           // 0x40
-    missing::<9> as *const (),    // 0x48 (2020: error event)
-    missing::<10> as *const (),   // 0x50 (2020: error record)
-    missing::<11> as *const (),   // 0x58 (2020: queue info)
+    enqueue_request as *const (),   // 0x18
+    enqueue_status as *const (),    // 0x20
+    missing::<5> as *const (),      // 0x28 (2020: fence signal)
+    submit as *const (),            // 0x30
+    missing::<7> as *const (),      // 0x38 (2020: cancel by tag)
+    close as *const (),             // 0x40
+    missing::<9> as *const (),      // 0x48 (2020: error event)
+    missing::<10> as *const (),     // 0x50 (2020: error record)
+    missing::<11> as *const (),     // 0x58 (2020: queue info)
+    enqueue_set_event as *const (), // 0x60 (X1: set an event)
+    missing::<13> as *const (),     // 0x68 (X2: queue info with options)
 ]);
 
 pub(crate) fn module() -> HleModule {
@@ -1777,6 +1867,27 @@ mod tests {
         let mut factory = std::ptr::null_mut();
         assert_eq!(DStorageGetFactory(&FACTORY, &mut factory), S_OK);
         factory
+    }
+
+    #[test]
+    fn a_refused_factory_interface_clears_the_out_pointer() {
+        // `_COM_Outptr_`: *ppv is null on failure, not the caller's stale value.
+        let unknown = Guid::new(0, 0, 0, [0; 8]);
+        let mut out = 0x1234 as *mut c_void;
+        assert_eq!(DStorageGetFactory(&unknown, &mut out), E_NOINTERFACE);
+        assert!(out.is_null());
+
+        let mut out = 0x1234 as *mut c_void;
+        assert_eq!(
+            DStorageGetFactory(std::ptr::null(), &mut out),
+            E_NOINTERFACE
+        );
+        assert!(out.is_null());
+
+        assert_eq!(
+            DStorageGetFactory(&FACTORY, std::ptr::null_mut()),
+            E_INVALIDARG
+        );
     }
 
     fn open(path: &std::path::Path) -> *mut c_void {
@@ -2258,6 +2369,68 @@ mod tests {
     }
 
     #[test]
+    fn file_input_scratch_reuses_only_small_complete_reads() {
+        let bytes = pattern(512 * 1024 + 1);
+        let (_dir, file) = file_with(&bytes);
+        let mut out = [0u8; 1];
+        let mut scratch = Vec::new();
+        for (offset, size) in [(32, 4096), (64, 512)] {
+            let req = request(ZLIB, out.as_mut_ptr().cast(), 1, file, offset, size);
+            let source = read_source(&req, &mut scratch).expect("file read");
+            assert!(matches!(&source, Cow::Borrowed(_)));
+            assert_eq!(source.as_ref(), &bytes[offset as usize..offset as usize + size]);
+        }
+        let reused = scratch.as_ptr();
+        let oversized = request(ZLIB, out.as_mut_ptr().cast(), 1, file, 0, bytes.len());
+        let source = read_source(&oversized, &mut scratch).expect("large file read");
+        assert!(matches!(&source, Cow::Owned(_)));
+        assert_eq!(source.as_ref(), bytes);
+        drop(source);
+        assert_eq!(scratch.as_ptr(), reused);
+
+        let short = request(ZLIB, out.as_mut_ptr().cast(), 1, file, bytes.len() as u64 - 2, 8);
+        assert!(read_source(&short, &mut scratch).is_err());
+        let valid = request(ZLIB, out.as_mut_ptr().cast(), 1, file, 1, 8);
+        assert_eq!(read_source(&valid, &mut scratch).unwrap().as_ref(), &bytes[1..9]);
+    }
+
+    #[test]
+    #[ignore = "measures warm file-backed DirectStorage reads"]
+    fn benchmark_zlib_file_input() {
+        const REQUESTS: usize = 96;
+        let mut state = 0x88_2231u32;
+        let plain: Vec<u8> = (0..256 * 1024)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 1);
+        let (_dir, file) = file_with(&compressed);
+        let mut out = vec![0u8; plain.len()];
+        let job = request(
+            ZLIB, out.as_mut_ptr().cast(), out.len(), file, 0, compressed.len(),
+        );
+        let mut input = Vec::new();
+        for sample in 0..=7 {
+            for _ in 0..8 {
+                assert_eq!(execute(&job, &mut input), Ok(()));
+            }
+            let start = std::time::Instant::now();
+            for _ in 0..REQUESTS {
+                assert_eq!(execute(&job, &mut input), Ok(()));
+            }
+            let duration = start.elapsed();
+            assert_eq!(out, plain);
+            if sample > 0 {
+                eprintln!("dstorage-input sample={sample} requests={REQUESTS} wall_ns={}", duration.as_nanos());
+            }
+        }
+    }
+
+    #[test]
     fn raw_and_zlib_reads_from_a_file() {
         let plain = pattern(300_000);
         let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
@@ -2444,6 +2617,51 @@ mod tests {
         assert!(l.start().is_some());
     }
 
+    /// `EnqueueSetEvent` (slot 12 of the X1 queue the title asks for): the
+    /// event is set once every earlier read has finished, and a failure
+    /// before it is still reported by the next status entry.
+    #[test]
+    fn an_event_waits_for_every_earlier_read_and_keeps_failures() {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+        assert_eq!(QUEUE_VTABLE.0.len(), 14);
+        assert_eq!(QUEUE_VTABLE.0[12], enqueue_set_event as *const ());
+        // SAFETY: a manual-reset event of our own, unnamed.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        assert!(!event.is_null());
+        // SAFETY: our event.
+        let set = || unsafe { WaitForSingleObject(event, 0) } == WAIT_OBJECT_0;
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        let array = status_array(1).cast::<Instance<StatusArray>>();
+        read(&mut l, 0, 0, 16);
+        read(&mut l, 0, 0, 16);
+        let lane = l.lanes.get_mut(&0).unwrap();
+        let null = std::ptr::null_mut();
+        lane.unsubmitted.push(Command::Status(Status {
+            array: null,
+            index: 0,
+            event: event as usize,
+        }));
+        add_ref_instance(array);
+        lane.unsubmitted.push(Command::Status(Status {
+            array,
+            index: 0,
+            event: 0,
+        }));
+        // SAFETY: an array we created.
+        (unsafe { &(*array).state.entries })[0].store(E_PENDING, Ordering::Release);
+        l.submit(0);
+        let jobs: Vec<Job> = (0..2).map(|_| l.start().unwrap()).collect();
+        l.finish(&jobs[1], Ok(()));
+        assert!(!set());
+        l.finish(&jobs[0], Err(INVALID_DATA));
+        assert!(set());
+        assert_eq!(result(array.cast(), 0), INVALID_DATA);
+        // SAFETY: our event.
+        unsafe { CloseHandle(event) };
+    }
+
     #[test]
     fn a_status_waits_for_every_earlier_read() {
         let mut l = lanes(STAGING);
@@ -2451,7 +2669,11 @@ mod tests {
         let array = status_array(2).cast::<Instance<StatusArray>>();
         let status = |index| {
             add_ref_instance(array);
-            Command::Status(Status { array, index })
+            Command::Status(Status {
+                array,
+                index,
+                event: 0,
+            })
         };
         read(&mut l, 0, 0, 16);
         read(&mut l, 0, 0, 16);
@@ -2488,6 +2710,41 @@ mod tests {
         void(queue, 0x30);
         assert_eq!(wait(array, 0), S_OK);
         assert_eq!(out, bc4_blocks());
+    }
+
+    #[test]
+    fn staging_bounds_zlib_bcpack_intermediates_from_memory() {
+        with_test_tables();
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&BC4_STREAM, 6);
+        let mut outputs = [[0u8; 16]; 2];
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        let options = ZLIB | (4 << 1) | MEMORY_SOURCE;
+        let intermediate = 24 << 20;
+        for out in &mut outputs {
+            let mut r = request(
+                options, out.as_mut_ptr().cast(), 16, packed.as_ptr().cast(), 0, packed.len(),
+            );
+            r.intermediate_size = intermediate;
+            l.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Read(r));
+        }
+        l.submit(0);
+        let first = l.start().expect("first read has space");
+        assert_eq!(execute(&first.request, &mut Vec::new()), Ok(()));
+        assert_eq!(outputs[0], bc4_blocks());
+        let second = l.start();
+        assert_eq!(
+            l.staged,
+            u64::from(intermediate),
+            "charge allocated scratch, even for memory input"
+        );
+        assert!(second.is_none(), "two 24 MiB intermediates exceed the 32 MiB budget");
+        l.finish(&first, Ok(()));
+        let second = l.start().expect("first completion frees space");
+        assert_eq!(execute(&second.request, &mut Vec::new()), Ok(()));
+        l.finish(&second, Ok(()));
+        assert_eq!(l.staged, 0);
+        assert_eq!(outputs[1], bc4_blocks());
     }
 
     /// BCPack tables we made (uniform models; BC4 index pairs: low 3 bits,
@@ -2685,7 +2942,11 @@ mod tests {
             .get_mut(&0)
             .unwrap()
             .unsubmitted
-            .push(Command::Status(Status { array, index: 0 }));
+            .push(Command::Status(Status {
+                array,
+                index: 0,
+                event: 0,
+            }));
         l.submit_as(0, By::Auto);
         // Only the plain read starts; the status waits behind the held one.
         let plain = l.start().unwrap();
@@ -2702,6 +2963,192 @@ mod tests {
         assert!(l.lanes[&0].statuses.is_empty());
     }
 
+    #[test]
+    fn auto_submit_keeps_status_results_on_their_side_of_a_page_hold() {
+        use crate::modules::xmem;
+
+        const CHILD: &str = "VICTORY_TEST_DSTORAGE_HELD_STATUS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // Isolate the scheduler's process-wide hold and worker settings.
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "modules::dstorage::tests::auto_submit_keeps_status_results_on_their_side_of_a_page_hold",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("VICTORY_DSTORAGE_HOLD_MS", "30000")
+                .env("VICTORY_DSTORAGE_WORKERS", "2")
+                .output()
+                .expect("run the held-status regression in a child");
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(result.status.success() && stdout.contains("1 passed"), "{stdout}{stderr}");
+            print!("{stdout}{stderr}");
+            return;
+        }
+
+        let (mut n, mut pages) = (2usize, [0usize; 2]);
+        assert_eq!(
+            xmem::XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()),
+            1
+        );
+        let mapped = xmem::XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            2 * PAGE,
+            0x2000 | 0x2040_0000, // reserve, 64 KiB pages
+            0,
+            0x04,
+        );
+        assert!(!mapped.is_null());
+        assert_eq!(
+            xmem::XMemMapPhysicalPages(mapped, 2, pages.as_ptr()),
+            mapped
+        );
+
+        let create: extern "system" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
+            call(factory(), 0x50);
+        let desc = QueueDesc {
+            source_type: 1,
+            capacity: 8,
+            priority: 0,
+            name: c"held status order".as_ptr(),
+            unknown: 1,
+        };
+        let mut queue = std::ptr::null_mut();
+        assert_eq!(create(factory(), &desc, std::ptr::null(), &mut queue), S_OK);
+        let array = status_array(2);
+        let plain = pattern(100);
+        let mut list = [pages[0]];
+        let mut too_small = [0xccu8; 16];
+        enqueue(
+            queue,
+            &request(
+                PAGE_DESTINATION | MEMORY_SOURCE,
+                list.as_mut_ptr().cast(),
+                plain.len(),
+                plain.as_ptr().cast(),
+                0,
+                plain.len(),
+            ),
+        );
+        enqueue_status(queue, array, 0);
+        enqueue(
+            queue,
+            &request(
+                MEMORY_SOURCE,
+                too_small.as_mut_ptr().cast(),
+                too_small.len(),
+                plain.as_ptr().cast(),
+                0,
+                plain.len(),
+            ),
+        );
+        // Half of eight: the queue auto-submits. The ordinary read is ready
+        // and fails even though the earlier physical-page read stays held.
+        enqueue_status(queue, array, 1);
+        {
+            let scheduler = scheduler().expect("test DirectStorage scheduler");
+            let lanes = scheduler.lock();
+            // SAFETY: the test holds a reference on its own queue.
+            let id = unsafe { &*queue.cast::<Instance<Queue>>() }.state.id;
+            assert_eq!(lanes.lanes[&id].held.len(), 3, "page and both statuses held");
+        }
+        assert_eq!([result(array, 0), result(array, 1)], [E_PENDING; 2]);
+
+        // SAFETY: the held request only reads this live list after Submit.
+        unsafe { list.as_mut_ptr().write_volatile(pages[1]) };
+        void(queue, 0x30);
+        let statuses = [wait(array, 0), wait(array, 1)];
+        // SAFETY: both mapped pages are live and their writes completed.
+        let (old, current) = unsafe {
+            (
+                std::slice::from_raw_parts(mapped.cast::<u8>(), plain.len()),
+                std::slice::from_raw_parts(mapped.cast::<u8>().add(PAGE), plain.len()),
+            )
+        };
+        assert!(old.iter().all(|&b| b == 0), "the old page was written");
+        assert_eq!(current, plain);
+        assert_eq!(too_small, [0xcc; 16]);
+        assert_eq!(
+            xmem::XMemMapPhysicalPages(mapped, 2, std::ptr::null()),
+            mapped
+        );
+        assert_eq!(xmem::XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+        release::<StatusArray>(array.cast());
+        release::<Queue>(queue.cast());
+        eprintln!("DirectStorage held statuses {statuses:#010x?}; both physical pages checked");
+        assert_eq!(statuses, [S_OK, E_INVALIDARG]);
+    }
+
+    #[test]
+    fn a_later_plain_read_never_delays_a_held_status() {
+        for later_running in [true, false] {
+            let mut l = lanes(STAGING);
+            l.lanes.insert(0, Lane::new(0, 64));
+            let array = status_array(4).cast::<Instance<StatusArray>>();
+            let status = |l: &mut Lanes, index| {
+                add_ref_instance(array);
+                // SAFETY: the test created the array and retains its reference.
+                let entries = unsafe { &(*array).state.entries };
+                entries[index as usize].store(E_PENDING, Ordering::Release);
+                l.lanes
+                    .get_mut(&0)
+                    .unwrap()
+                    .unsubmitted
+                    .push(Command::Status(Status {
+                        array,
+                        index,
+                        event: 0,
+                    }));
+            };
+            for batch in 0..2u32 {
+                read(&mut l, 0, PAGE_DESTINATION, 16 + batch);
+                status(&mut l, batch * 2);
+                read(&mut l, 0, 0, 16 + batch);
+                status(&mut l, batch * 2 + 1);
+                l.submit_as(0, By::Auto);
+            }
+            // Both batches offered their plain reads while holding the pages.
+            assert_eq!(l.lanes[&0].reads.len(), 2);
+            let first_later = later_running.then(|| l.start().unwrap());
+            let second_later = later_running.then(|| l.start().unwrap());
+            l.release_held(Duration::ZERO);
+            let page = l.start().unwrap();
+            assert_eq!(
+                (page.request.options, page.request.destination_size),
+                (PAGE_DESTINATION, 16)
+            );
+            l.finish(&page, Ok(()));
+            assert_eq!(result(array.cast(), 0), S_OK, "later running={later_running}");
+            assert_eq!(result(array.cast(), 1), E_PENDING);
+            let later = first_later.unwrap_or_else(|| l.start().unwrap());
+            assert_eq!(
+                (later.request.options, later.request.destination_size),
+                (0, 16)
+            );
+            l.finish(&later, Err(INVALID_DATA));
+            assert_eq!(result(array.cast(), 1), INVALID_DATA);
+
+            let page = l.start().unwrap();
+            assert_eq!(
+                (page.request.options, page.request.destination_size),
+                (PAGE_DESTINATION, 17)
+            );
+            l.finish(&page, Ok(()));
+            assert_eq!(result(array.cast(), 2), S_OK);
+            assert_eq!(result(array.cast(), 3), E_PENDING);
+            let later = second_later.unwrap_or_else(|| l.start().unwrap());
+            assert_eq!(
+                (later.request.options, later.request.destination_size),
+                (0, 17)
+            );
+            l.finish(&later, Ok(()));
+            assert_eq!(result(array.cast(), 3), S_OK);
+            release::<StatusArray>(array);
+        }
+    }
+
     /// A queue that submitted itself, holding a read into pages and the
     /// status behind it, after its plain read ran.
     fn held_page_read() -> Lanes {
@@ -2715,7 +3162,11 @@ mod tests {
             .get_mut(&0)
             .unwrap()
             .unsubmitted
-            .push(Command::Status(Status { array, index: 0 }));
+            .push(Command::Status(Status {
+                array,
+                index: 0,
+                event: 0,
+            }));
         l.submit_as(0, By::Auto);
         let plain = l.start().unwrap();
         l.finish(&plain, Ok(()));
@@ -2731,13 +3182,18 @@ mod tests {
         l.release_held(Duration::from_secs(3600));
         assert_eq!(l.lanes[&0].held.len(), 2);
         assert!(l.start().is_none());
-        // The Submit never came: they start anyway.
+        // A second page read queued for the next Submit may still name
+        // the wrong pages. Only the batch that auto-submitted can start.
+        read(&mut l, 0, PAGE_DESTINATION, 32);
         l.release_held(Duration::ZERO);
         assert!(l.lanes[&0].held.is_empty());
         let paged = l.start().unwrap();
-        assert_eq!(paged.request.options, PAGE_DESTINATION);
+        assert_eq!(paged.request.destination_size, 16);
         l.finish(&paged, Ok(()));
         assert!(l.lanes[&0].statuses.is_empty());
+        assert!(l.start().is_none());
+        l.submit(0);
+        assert_eq!(l.start().unwrap().request.destination_size, 32);
     }
 
     #[test]
@@ -2888,5 +3344,22 @@ mod tests {
         }
         assert_eq!(xmem::XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(xmem::XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+}
+
+/// Sizes and offsets as the console lays them out.
+#[cfg(test)]
+mod abi {
+    use super::*;
+
+    #[test]
+    fn layouts_match_the_console() {
+        assert_layout!(QueueDesc, 32, {
+            source_type: 0, capacity: 8, priority: 10, name: 16, unknown: 24,
+        });
+        assert_layout!(Request, 72, {
+            options: 0, destination: 8, page_offset: 16, destination_size: 24, source: 32,
+            offset: 40, source_size: 48, intermediate_size: 52, tag: 56, name: 64,
+        });
     }
 }

@@ -19,6 +19,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -122,21 +123,113 @@ fn piece_hash(bytes: &[u8]) -> u64 {
 mod snapshot;
 use snapshot::Snapshot;
 
-fn merge_writeback(title: &mut [u8], host: &mut [u8], old: &[u8]) -> bool {
-    let mut changed = 0;
-    for ((title_byte, host_byte), old_byte) in title.iter_mut().zip(host).zip(old) {
-        let mask = 0u8.wrapping_sub(u8::from(*host_byte != *old_byte));
-        let delta = (*title_byte ^ *host_byte) & mask;
-        *title_byte ^= delta;
-        *host_byte = *title_byte;
-        changed |= delta;
+/// Merges GPU writes (`host` != `old`) into `title` and pulls non-GPU title
+/// updates into `host`, returning the tight `[first, last)` byte span where
+/// `title` changed (or `None` when `title` already had the merged bytes).
+fn merge_writeback_span(title: &mut [u8], host: &mut [u8], old: &[u8]) -> Option<(usize, usize)> {
+    let n = title.len().min(host.len()).min(old.len());
+    let mut first = usize::MAX;
+    let mut last = 0usize;
+    let mut off = 0usize;
+    while off + 8 <= n {
+        let h = u64::from_ne_bytes(host[off..off + 8].try_into().unwrap());
+        let o = u64::from_ne_bytes(old[off..off + 8].try_into().unwrap());
+        if h == o {
+            let t = u64::from_ne_bytes(title[off..off + 8].try_into().unwrap());
+            if h != t {
+                host[off..off + 8].copy_from_slice(&title[off..off + 8]);
+            }
+            off += 8;
+            continue;
+        }
+        for i in off..off + 8 {
+            if host[i] != old[i] {
+                if title[i] != host[i] {
+                    title[i] = host[i];
+                    first = first.min(i);
+                    last = i + 1;
+                }
+            } else {
+                host[i] = title[i];
+            }
+        }
+        off += 8;
     }
-    changed != 0
+    for i in off..n {
+        if host[i] != old[i] {
+            if title[i] != host[i] {
+                title[i] = host[i];
+                first = first.min(i);
+                last = i + 1;
+            }
+        } else {
+            host[i] = title[i];
+        }
+    }
+    (first < last).then_some((first, last))
+}
+
+#[cfg(test)]
+fn merge_writeback(title: &mut [u8], host: &mut [u8], old: &[u8]) -> bool {
+    merge_writeback_span(title, host, old).is_some()
+}
+
+/// Returns the tight `[first, last)` byte span where `a` and `b` differ,
+/// scanning 8 bytes at a time.
+fn diff_span(a: &[u8], b: &[u8]) -> Option<(usize, usize)> {
+    let n = a.len().min(b.len());
+    let mut off = 0usize;
+    while off + 8 <= n && a[off..off + 8] == b[off..off + 8] {
+        off += 8;
+    }
+    while off < n && a[off] == b[off] {
+        off += 1;
+    }
+    if off == n {
+        return None;
+    }
+    let first = off;
+    let mut end = n;
+    while end >= first + 8 && a[end - 8..end] == b[end - 8..end] {
+        end -= 8;
+    }
+    while end > first && a[end - 1] == b[end - 1] {
+        end -= 1;
+    }
+    Some((first, end))
+}
+
+/// Copies coalesced changed spans `[span_from, span_to)` from `data` back into
+/// title memory, holding one `watch::writing` guard per contiguous 64 KiB page run.
+///
+/// # Safety
+/// Every `(span_from, span_to)` must lie within `[start, start + shadow_len)`,
+/// and `data` must point to the live mapped host shadow starting at `start`.
+unsafe fn flush_writeback_spans(start: usize, data: *const u8, writes: &[(usize, usize)]) {
+    let mut idx = 0;
+    while idx < writes.len() {
+        let run_first_page = writes[idx].0 / PAGE;
+        let mut run_last_page = writes[idx].1.div_ceil(PAGE);
+        let mut end_idx = idx + 1;
+        while end_idx < writes.len() && writes[end_idx].0 / PAGE <= run_last_page {
+            run_last_page = run_last_page.max(writes[end_idx].1.div_ceil(PAGE));
+            end_idx += 1;
+        }
+        let guard_from = run_first_page * PAGE;
+        let guard_len = (run_last_page - run_first_page) * PAGE;
+        let _writing = crate::watch::writing(guard_from, guard_len);
+        for &(span_from, span_to) in &writes[idx..end_idx] {
+            // SAFETY: caller guarantees `[span_from, span_to)` is inside the shadow.
+            let src = unsafe { data.add(span_from - start) };
+            crate::host::write_mapped(span_from as *mut u8, src, span_to - span_from);
+        }
+        idx = end_idx;
+    }
 }
 
 #[test]
 fn writeback_merge_matches_bytewise_oracle() {
-    for len in [0, 1, 63, 64, 65, 193, 65_536] {
+    for len in [0, 1, 7, 8, 9, 63, 64, 65, 193, 65_536] {
         let old = vec![0x11; len];
         for stride in [1, 5, 67, len + 1] {
             let mut title = old.clone();
@@ -153,8 +246,13 @@ fn writeback_merge_matches_bytewise_oracle() {
                 .zip(&title)
                 .map(|((&gpu, &previous), &cpu)| if gpu == previous { cpu } else { gpu })
                 .collect();
-            let changed = expected != title;
-            assert_eq!(merge_writeback(&mut title, &mut host, &old), changed);
+            let first_diff = expected.iter().zip(&title).position(|(a, b)| a != b);
+            let last_diff = expected.iter().zip(&title).rposition(|(a, b)| a != b).map(|i| i + 1);
+            let expected_span = first_diff.zip(last_diff);
+            assert_eq!(diff_span(&expected, &title), expected_span);
+            let got_span = merge_writeback_span(&mut title, &mut host, &old);
+            assert_eq!(got_span, expected_span);
+            assert!(!merge_writeback(&mut title, &mut host, &old));
             assert_eq!(title, expected);
             assert_eq!(host, expected);
         }
@@ -205,8 +303,12 @@ pub(crate) struct Shadow {
     base: u64,
     slice: Option<Slice>,
     /// True when the title's virtual range `[start, start + len)` is
-    /// `mach_vm_remap`-aliased onto `buffer`'s physical pages (zero-copy).
+    /// backed in place (`TitleBuffer`, zero-copy) or shares a canonical
+    /// in-place buffer via physical page aliasing.
     aliased: bool,
+    /// Keeps an in-place title buffer's host heap/residency alive while this
+    /// shadow lives. Declared after `buffer` so `buffer` drops first.
+    residency: Option<Arc<crate::host::HostResidency>>,
     /// Per-256-byte-piece 64-bit hashes of the last title-memory bytes copied
     /// into this shadow (lazy-allocated on first copy; leaf lock; unused when
     /// `aliased`). `0` marks an uncopied or invalidated piece.
@@ -338,20 +440,36 @@ fn pooled(required: usize, preferred: usize) -> Option<Vec<u8>> {
 /// Returns a snapshot buffer to the pool, which keeps the largest up to
 /// [`POOL_BYTES`] in all: a world submission snapshots several copies, and
 /// fresh buffers cost a page fault per 4 KiB touched (millions per frame).
-/// What no snapshot used for a while goes at the present ([`trim_pool`]).
+/// What no snapshot used for a while goes at the present ([`trim_pools`]).
 fn give_back(v: Vec<u8>) {
     let now = std::time::Instant::now();
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.give(v, now, POOL_BYTES);
 }
 
-/// At each present: frees the largest pooled buffer no snapshot took lately
-/// (the peak of a heavy frame, which `pooled` never picks again once lighter
-/// frames fit smaller ones), outside the pool's lock.
-pub(crate) fn trim_pool() {
-    let now = std::time::Instant::now();
+/// At each present, release at most one cold buffer from the snapshot
+/// pool and at most one from the exact-view arena.
+pub(crate) fn trim_pools() {
+    trim_pools_at(Instant::now());
+}
+
+fn trim_pools_at(now: Instant) {
     let freed = POOL.lock().unwrap_or_else(|e| e.into_inner()).trim(now);
     drop(freed);
+
+    // A recording thread may be making a D3D12 buffer under this lock.
+    // A later present can retry instead of waiting for it.
+    let mut arena = match ARENA.try_lock() {
+        Ok(arena) => arena,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    let freed = arena.take_cold_chunk(now);
+    drop(arena);
+    if let Some(chunk) = freed {
+        tracing::debug!(bytes = chunk.size, "released a cold exact-view arena buffer");
+        crate::host::release_later(Box::new(chunk.buffer));
+    }
 }
 
 /// Snapshot memory kept for reuse at most.
@@ -569,11 +687,12 @@ impl Shadow {
     }
 
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
-    /// and keeps the copy alive until the list is reset.
-    pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+    /// and keeps the copy alive until the list is reset. Whether the list
+    /// had not asked for them since its last title copy.
+    pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) -> bool {
         self.touch();
         let len = len.min(self.start + self.len - address);
-        list.defer_refresh(self, address as usize, len as usize);
+        list.defer_refresh(self, address as usize, len as usize)
     }
 
     /// A view or a list asks for the copy in this frame. The refresh of
@@ -616,6 +735,7 @@ impl Shadow {
             base: slice.map_or(0, |s| s.offset),
             slice,
             aliased: false,
+            residency: None,
             sums: Mutex::default(),
             has_sums: AtomicBool::new(false),
             used: AtomicU64::new(crate::queue::presented()),
@@ -654,6 +774,7 @@ impl Shadow {
             base,
             slice: None,
             aliased: true,
+            residency: None,
             sums: Mutex::default(),
             has_sums: AtomicBool::new(false),
             used: AtomicU64::new(crate::queue::presented()),
@@ -665,9 +786,88 @@ impl Shadow {
         shadow
     }
 
-    #[cfg(test)]
+    /// A zero-copy shadow created from a backend [`TitleBuffer`].
+    pub(crate) fn new_in_place(
+        tb: crate::backend::TitleBuffer<ID3D12Resource, crate::host::HostResidency>,
+        start: u64,
+        len: u64,
+    ) -> Arc<Shadow> {
+        let marks = marks().take(pages(start, len));
+        let shadow = Arc::new(Shadow {
+            buffer: tb.buffer,
+            data: tb.cpu,
+            gpu: tb.gpu,
+            start,
+            len,
+            tracked: None,
+            pending: Mutex::default(),
+            before: Mutex::default(),
+            marks,
+            widened: Mutex::default(),
+            widened_source: Mutex::default(),
+            has_widened: AtomicBool::new(false),
+            base: tb.offset,
+            slice: None,
+            aliased: true,
+            residency: Some(Arc::new(tb.residency)),
+            sums: Mutex::default(),
+            has_sums: AtomicBool::new(false),
+            used: AtomicU64::new(crate::queue::presented()),
+            used_ms: AtomicU64::new(NOW_MS.load(Ordering::Relaxed)),
+        });
+        if let Some(base) = marks {
+            self::marks().owners.insert(base, Arc::downgrade(&shadow));
+        }
+        shadow
+    }
+
+    /// Another virtual view `[start, start + len)` over the exact same physical
+    /// pages as `[canonical_start, canonical_start + len)` of `canonical`,
+    /// reusing `canonical`'s GPU buffer so only one buffer backs a physical page.
+    pub(crate) fn new_aliased_view(
+        canonical: &Arc<Shadow>,
+        start: u64,
+        canonical_start: u64,
+        len: u64,
+    ) -> Arc<Shadow> {
+        let delta = canonical_start - canonical.start;
+        // SAFETY: `canonical_start..canonical_start + len` lies inside `canonical`.
+        let data = unsafe { canonical.data.add(delta as usize) };
+        let marks = marks().take(pages(start, len));
+        let shadow = Arc::new(Shadow {
+            buffer: canonical.buffer.clone(),
+            data,
+            gpu: canonical.gpu(canonical_start),
+            start,
+            len,
+            tracked: None,
+            pending: Mutex::default(),
+            before: Mutex::default(),
+            marks,
+            widened: Mutex::default(),
+            widened_source: Mutex::default(),
+            has_widened: AtomicBool::new(false),
+            base: canonical.offset(canonical_start),
+            slice: None,
+            aliased: true,
+            residency: canonical.residency.clone(),
+            sums: Mutex::default(),
+            has_sums: AtomicBool::new(false),
+            used: AtomicU64::new(crate::queue::presented()),
+            used_ms: AtomicU64::new(NOW_MS.load(Ordering::Relaxed)),
+        });
+        if let Some(base) = marks {
+            self::marks().owners.insert(base, Arc::downgrade(&shadow));
+        }
+        shadow
+    }
+
     pub(crate) fn is_aliased(&self) -> bool {
         self.aliased
+    }
+
+    pub(crate) fn has_widened(&self) -> bool {
+        self.has_widened.load(Ordering::Acquire)
     }
 
     /// The view-mark entry (`victory_shader::emit`, "Write marks") of a
@@ -857,6 +1057,7 @@ impl Shadow {
             const PIECE: usize = 64 << 10;
             let mut title = vec![0u8; PIECE];
             let mut scratch = Vec::new();
+            let mut writes: crate::watch::Runs = Vec::new();
             let mut synced = Vec::new();
             let mut at = from;
             while at < to {
@@ -879,9 +1080,12 @@ impl Shadow {
                 {
                     // Title memory with the GPU's bytes put in; the copy
                     // takes the title's bytes in turn.
-                    if merge_writeback(title, host, old) {
-                        let _writing = crate::watch::writing(start + at, n);
-                        crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
+                    if let Some((lo, hi)) = merge_writeback_span(title, host, old) {
+                        let (span_from, span_to) = (start + at + lo, start + at + hi);
+                        match writes.last_mut() {
+                            Some((_, end)) if *end == span_from => *end = span_to,
+                            _ => writes.push((span_from, span_to)),
+                        }
                         written += n;
                     }
                     self.sync_sums_from_host(start + at, start + at + n);
@@ -895,6 +1099,10 @@ impl Shadow {
                     self.refresh_widened(start + at, start + at + n);
                 }
                 at += n;
+            }
+            if !writes.is_empty() {
+                // SAFETY: every span lies inside `[start, start + len)`.
+                unsafe { flush_writeback_spans(start, self.data, &writes) };
             }
             // Pages made equal to title memory are current in the copy, so
             // our own write is not taken for the title's; others keep what
@@ -976,6 +1184,7 @@ impl Shadow {
         let mut writes: crate::watch::Runs = Vec::new();
         let mut taken = Vec::new();
         let mut title = Vec::new();
+        let mut written = 0usize;
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
         for &page in pages {
             let (from, to) = (page.max(start), (page + PAGE).min(end));
@@ -997,20 +1206,23 @@ impl Shadow {
             if !crate::host::read_into(from as *const u8, &mut title) {
                 continue;
             }
-            let differs = match &saved {
+            let changed_span = match &saved {
                 // The title's bytes are the copy's from before: what differs
                 // is the shaders'.
-                None => *host != title[..],
+                None => diff_span(host, &title),
                 Some(before) => {
                     let before = &before[from - page..to - page];
-                    merge_writeback(&mut title, host, before)
+                    merge_writeback_span(&mut title, host, before)
                 }
             };
-            if differs {
+            if let Some((lo, hi)) = changed_span {
+                let (span_from, span_to) = (from + lo, from + hi);
                 match writes.last_mut() {
-                    Some((_, end)) if *end == from => *end = to,
-                    _ => writes.push((from, to)),
+                    Some((_, end)) if *end == span_from => *end = span_to,
+                    _ => writes.push((span_from, span_to)),
                 }
+                self.sync_sums_from_host(from, to);
+                written += n;
             } else if saved.is_some() {
                 self.sync_sums_from_host(from, to);
             }
@@ -1027,16 +1239,9 @@ impl Shadow {
             }
         }
         drop(before);
-        let mut written = 0;
-        for (from, to) in writes {
-            let len = to - from;
-            let _writing = crate::watch::writing(from, len);
-            // SAFETY: this run is inside the shadow. The GPU is done and
-            // widened_source keeps the merged bytes stable until the write.
-            let src = unsafe { self.data.add(from - start) };
-            crate::host::write_mapped(from as *mut u8, src, len);
-            self.sync_sums_from_host(from, to);
-            written += len;
+        if !writes.is_empty() {
+            // SAFETY: every span lies inside `[start, end)`.
+            unsafe { flush_writeback_spans(start, self.data, &writes) };
         }
         if !taken.is_empty() {
             t.taken(&taken);
@@ -1559,14 +1764,21 @@ pub(crate) fn mark_owners() -> std::collections::HashSet<usize> {
 /// [`mark_owners`], each with its memory (start, bytes):
 /// `VICTORY_PREP_AHEAD=ranges` keeps a preparation off all of it while a
 /// flight marking its writes is in the air.
-pub(crate) fn mark_owner_extents() -> Vec<(usize, usize, usize)> {
+pub(crate) fn mark_owner_extents() -> Vec<(usize, usize, usize, bool)> {
     let mut seen = std::collections::HashSet::new();
     marks()
         .owners
         .values()
         .filter_map(std::sync::Weak::upgrade)
         .filter(|s| seen.insert(Arc::as_ptr(s) as usize))
-        .map(|s| (Arc::as_ptr(&s) as usize, s.start as usize, s.len as usize))
+        .map(|s| {
+            (
+                Arc::as_ptr(&s) as usize,
+                s.start as usize,
+                s.len as usize,
+                s.is_aliased() && !s.has_widened(),
+            )
+        })
         .collect()
 }
 
@@ -1997,6 +2209,11 @@ pub(crate) fn generation() -> u64 {
 /// `BUFFERS`, `ALIASED`, or `LOOSE` (while holding that table's write lock).
 static LOOKUP_EPOCH: AtomicU64 = AtomicU64::new(1);
 
+/// Validate a pre-resolved view against the same topology as the lookup cache.
+pub(crate) fn lookup_epoch() -> u64 {
+    LOOKUP_EPOCH.load(Ordering::Acquire)
+}
+
 fn lookup_changed() {
     LOOKUP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
@@ -2027,13 +2244,18 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    let mut map = buffers();
-    if let Some(entry) = map.remove(&(start, resource)) {
-        if entry.shadow.is_some() {
-            changed();
-        } else {
-            lookup_changed();
+    let removed = {
+        let mut map = buffers();
+        let removed = map.remove(&(start, resource));
+        match &removed {
+            Some(Entry { shadow: Some(_), .. }) => changed(),
+            Some(_) => lookup_changed(),
+            None => {}
         }
+        removed
+    };
+    if let Some(shadow) = removed.and_then(|entry| entry.shadow) {
+        crate::bindless::forget_shadow(Arc::as_ptr(&shadow) as usize);
     }
 }
 
@@ -2090,24 +2312,44 @@ pub(crate) fn register_aliased(shadow: Arc<Shadow>) {
 }
 
 pub(crate) fn unregister_aliased(start: u64) -> bool {
-    let mut map = ALIASED.write().unwrap_or_else(|e| e.into_inner());
-    let removed = map.remove(&start).is_some();
-    if removed {
-        ALIASED_COUNT.fetch_sub(1, Ordering::Release);
-        changed();
+    let removed = {
+        let mut map = ALIASED.write().unwrap_or_else(|e| e.into_inner());
+        let removed = map.remove(&start);
+        if removed.is_some() {
+            ALIASED_COUNT.fetch_sub(1, Ordering::Release);
+            changed();
+        }
+        removed
+    };
+    if let Some(shadow) = removed {
+        crate::bindless::forget_shadow(Arc::as_ptr(&shadow) as usize);
+        true
+    } else {
+        false
     }
-    removed
 }
 
-fn find_aliased(address: u64, end: u64) -> Option<Arc<Shadow>> {
-    if ALIASED_COUNT.load(Ordering::Acquire) == 0 {
-        return None;
-    }
-    let map = ALIASED.read().unwrap_or_else(|e| e.into_inner());
+pub(crate) enum CanonicalAlias {
+    /// No physical alias page overlaps an existing in-place buffer.
+    None,
+    /// Every page of `[start, start + len)` maps contiguously onto
+    /// `[canonical_start, canonical_start + len)` of `canonical`.
+    Reuse(Arc<Shadow>, u64),
+    /// At least one physical alias page overlaps an existing in-place buffer,
+    /// but not contiguously within one canonical buffer: refuse to create a
+    /// second GPU buffer over the same physical page (#221).
+    Conflict,
+}
+
+fn find_covering_in_map(
+    map: &BTreeMap<u64, Arc<Shadow>>,
+    span: u64,
+    address: u64,
+    end: u64,
+) -> Option<&Arc<Shadow>> {
     if map.is_empty() {
         return None;
     }
-    let span = ALIASED_SPAN.load(Ordering::Relaxed);
     let lowest = end.saturating_sub(span);
     if lowest > address {
         return None;
@@ -2115,7 +2357,78 @@ fn find_aliased(address: u64, end: u64) -> Option<Arc<Shadow>> {
     map.range(lowest..=address)
         .rev()
         .find(|(_, s)| s.start + s.len >= end)
-        .map(|(_, s)| s.clone())
+        .map(|(_, s)| s)
+}
+
+fn has_overlap_in_map(
+    map: &BTreeMap<u64, Arc<Shadow>>,
+    span: u64,
+    start: u64,
+    end: u64,
+) -> bool {
+    let lowest = start.saturating_sub(span);
+    if map
+        .range(lowest..=start)
+        .rev()
+        .any(|(&s, sh)| s + sh.len > start)
+    {
+        return true;
+    }
+    map.range(start..end).next().is_some()
+}
+
+pub(crate) fn canonical_aliased(start: u64, len: u64) -> CanonicalAlias {
+    let page = crate::watch::PAGE;
+    if len == 0
+        || ALIASED_COUNT.load(Ordering::Acquire) == 0
+        || !crate::watch::aliased(start as usize, len as usize)
+    {
+        return CanonicalAlias::None;
+    }
+    let links = crate::watch::alias_links(start as usize, len as usize);
+    if links.is_empty() {
+        return CanonicalAlias::None;
+    }
+    let map = ALIASED.read().unwrap_or_else(|e| e.into_inner());
+    let span = ALIASED_SPAN.load(Ordering::Relaxed);
+    let any_overlap = links.iter().any(|(_, others)| {
+        others.iter().any(|&p| {
+            let p_start = (p * page) as u64;
+            has_overlap_in_map(&map, span, p_start, p_start + page as u64)
+        })
+    });
+    if !any_overlap {
+        return CanonicalAlias::None;
+    }
+    let page_count = (len as usize) / page;
+    let first_page = (start as usize) / page;
+    if links.len() == page_count
+        && links
+            .iter()
+            .enumerate()
+            .all(|(k, (p, _))| *p == first_page + k)
+    {
+        for &target0 in &links[0].1 {
+            let canonical_start = (target0 * page) as u64;
+            let Some(canonical) =
+                find_covering_in_map(&map, span, canonical_start, canonical_start + len)
+            else {
+                continue;
+            };
+            if (1..page_count).all(|k| links[k].1.contains(&(target0 + k))) {
+                return CanonicalAlias::Reuse(canonical.clone(), canonical_start);
+            }
+        }
+    }
+    CanonicalAlias::Conflict
+}
+
+fn find_aliased(address: u64, end: u64) -> Option<Arc<Shadow>> {
+    if ALIASED_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let map = ALIASED.read().unwrap_or_else(|e| e.into_inner());
+    find_covering_in_map(&map, ALIASED_SPAN.load(Ordering::Relaxed), address, end).cloned()
 }
 
 /// Number of sets in the per-thread 2-way lookup cache (power of two).
@@ -2239,6 +2552,11 @@ pub(crate) fn log_lookups(frames: f64) {
     }
 }
 
+#[cfg(feature = "diagnostics")]
+mod physical_census;
+#[cfg(feature = "diagnostics")]
+pub use physical_census::{PhysicalCopyExtent, on_physical_copy_extents};
+
 /// Logs the host buffers the copies of title memory hold, once per report:
 /// one per title buffer and one per window of loose memory, and the
 /// zero-copy aliases, whose host buffers are the title's own memory
@@ -2281,6 +2599,7 @@ pub(crate) fn log_held() {
         aliased.0,
         aliased.1,
     );
+    physical_census::log();
 }
 
 /// User virtual space ends at 2^47 on x86_64 Windows; pages below
@@ -2302,7 +2621,7 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
         shadow.touch();
         return Some(shadow);
     }
-    let epoch = LOOKUP_EPOCH.load(Ordering::Acquire);
+    let epoch = lookup_epoch();
     let hit = LOOKUP_CACHE.with(|cell| {
         let mut guard = cell.borrow_mut();
         guard.as_mut().and_then(|cache| cache.get(epoch, address, end))
@@ -2428,6 +2747,21 @@ fn loose_window_size(asked: Option<bool>, rosetta: bool, total_ram: Option<u64>)
     if small { SMALL_WINDOW } else { LARGE_WINDOW }
 }
 
+/// Opt-in (`VICTORY_ALIAS_LOOSE=1`): a window of title memory outside any
+/// buffer is aliased onto its host buffer (zero copy, `crate::alias`)
+/// instead of being copied every submission, where every page of it is
+/// committed.
+///
+/// Off by default. A window is not an allocation of the title's: it is cut
+/// around whatever address a draw referenced, so nothing tells us when the
+/// title frees or reuses the memory under it, as `XMemFree` does for the
+/// buffers aliased at allocation. The remap also takes the window whole,
+/// so it claims the title's other data sharing those pages.
+fn alias_loose() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ALIAS_LOOSE"))
+}
+
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
 
@@ -2472,6 +2806,31 @@ fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
     }
     if !crate::texture::committed(address as *const u8, 1) {
         return None;
+    }
+    // Zero-copy instead of a copy per submission, where the whole window is
+    // committed: the remap preserves the window's contents by reading every
+    // page of it first, so one uncommitted page would fault. The check above
+    // only vouches for the address asked about.
+    if alias_loose() && crate::texture::committed(start as *const u8, len as usize) {
+        drop(map);
+        if crate::alias::alias_region(start as usize, len as usize, true) {
+            tracing::debug!(
+                start = format_args!("{start:#x}"),
+                len,
+                "loose memory aliased zero-copy"
+            );
+            return find_aliased(address, end);
+        }
+        // Refused: another window aliased over it first, or the remap failed.
+        if let Some(shadow) = find_aliased(address, end) {
+            return Some(shadow);
+        }
+        map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(shadow) =
+            enclosing_window(&map, LOOSE_SPAN.load(Ordering::Relaxed), address, end)
+        {
+            return Some(shadow.clone());
+        }
     }
     let (buffer, data) = host()?.shared_buffer(len)?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
@@ -2529,9 +2888,11 @@ pub(crate) fn log_views(frames: f64) {
         .count();
     let (chunks, held) = {
         let a = arena();
-        // SAFETY: live buffers.
-        let size = |c: &(ID3D12Resource, usize, u64, BTreeMap<u64, u64>)| unsafe { c.0.GetDesc() }.Width;
-        let held: u64 = a.chunks.iter().map(|c| size(c) - c.3.values().sum::<u64>()).sum();
+        let held: u64 = a
+            .chunks
+            .values()
+            .map(|chunk| chunk.size - chunk.free.values().sum::<u64>())
+            .sum();
         (a.chunks.len(), held)
     };
     if asks > 0 {
@@ -2597,15 +2958,29 @@ struct Slice {
 /// of memory each (~5,000 live).
 #[derive(Default)]
 struct Arena {
-    /// Each buffer, its mapping and host address, and its free runs
-    /// (offset → bytes).
-    chunks: Vec<(ID3D12Resource, usize, u64, BTreeMap<u64, u64>)>,
+    /// Chunk IDs never move when another chunk gives up its buffer.
+    chunks: BTreeMap<usize, ArenaChunk>,
+    next_chunk: usize,
+}
+
+struct ArenaChunk {
+    buffer: ID3D12Resource,
+    data: usize,
+    gpu: u64,
+    size: u64,
+    /// Free runs, offset to length in bytes.
+    free: BTreeMap<u64, u64>,
+    /// Time of the last slice's return, for reclamation after a view spike.
+    empty_since: Option<Instant>,
 }
 
 /// Bytes of each arena buffer (a larger copy gets one of its size).
 const CHUNK: u64 = 16 << 20;
 
-static ARENA: Mutex<Arena> = Mutex::new(Arena { chunks: Vec::new() });
+static ARENA: Mutex<Arena> = Mutex::new(Arena {
+    chunks: BTreeMap::new(),
+    next_chunk: 0,
+});
 
 fn arena() -> std::sync::MutexGuard<'static, Arena> {
     ARENA.lock().unwrap_or_else(|e| e.into_inner())
@@ -2629,7 +3004,10 @@ impl Arena {
                 (start + len <= at + n).then_some((at, n, start))
             })
         };
-        let found = self.chunks.iter().enumerate().find_map(|(c, chunk)| fits(&chunk.3).map(|f| (c, f)));
+        let found = self
+            .chunks
+            .iter()
+            .find_map(|(&id, chunk)| fits(&chunk.free).map(|run| (id, run)));
         let (chunk, (at, n, start)) = match found {
             Some(found) => found,
             None => {
@@ -2638,27 +3016,50 @@ impl Arena {
                 crate::host::name(&buffer, || format!("title views {size:#x}"));
                 // SAFETY: a live buffer.
                 let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-                let free = BTreeMap::from([(0, size)]);
-                self.chunks.push((buffer, data as usize, gpu, free));
-                let c = self.chunks.len() - 1;
-                (c, fits(&self.chunks[c].3)?)
+                let id = self.next_chunk;
+                self.next_chunk += 1;
+                self.chunks.insert(
+                    id,
+                    ArenaChunk {
+                        buffer,
+                        data: data as usize,
+                        gpu,
+                        size,
+                        free: BTreeMap::from([(0, size)]),
+                        empty_since: None,
+                    },
+                );
+                (id, (0, size, 0))
             }
         };
-        let (buffer, data, gpu, free) = &mut self.chunks[chunk];
-        free.remove(&at);
+        let entry = self
+            .chunks
+            .get_mut(&chunk)
+            .expect("arena chunk selected above");
+        entry.empty_since = None;
+        entry.free.remove(&at);
         if start > at {
-            free.insert(at, start - at);
+            entry.free.insert(at, start - at);
         }
         if at + n > start + len {
-            free.insert(start + len, at + n - start - len);
+            entry.free.insert(start + len, at + n - start - len);
         }
         let slice = Slice { chunk, offset: start, len };
-        Some((buffer.clone(), (*data + start as usize) as *mut u8, *gpu + start, slice))
+        Some((
+            entry.buffer.clone(),
+            (entry.data + start as usize) as *mut u8,
+            entry.gpu + start,
+            slice,
+        ))
     }
 
     /// A run goes back, joined to its free neighbours.
     fn give_back(&mut self, slice: Slice) {
-        let Some((_, _, _, free)) = self.chunks.get_mut(slice.chunk) else { return };
+        let chunk = self
+            .chunks
+            .get_mut(&slice.chunk)
+            .expect("live slice keeps its chunk");
+        let free = &mut chunk.free;
         let (mut at, mut n) = (slice.offset, slice.len);
         if let Some((&before, &m)) = free.range(..at).next_back()
             && before + m == at
@@ -2670,6 +3071,25 @@ impl Arena {
             n += m;
         }
         free.insert(at, n);
+        if at == 0 && n == chunk.size {
+            chunk.empty_since = Some(Instant::now());
+        }
+    }
+
+    /// Remove an empty chunk only after the reuse window. Its slices came
+    /// back when their last Shadow owners (lists and descriptor slots, also
+    /// while retired) disappeared, so no GPU work can still use its buffer.
+    fn take_cold_chunk(&mut self, now: Instant) -> Option<ArenaChunk> {
+        let (&id, _) = self
+            .chunks
+            .iter()
+            .filter(|(_, chunk)| {
+                chunk.empty_since.is_some_and(|at| {
+                    now.saturating_duration_since(at) > crate::recent::WINDOW
+                })
+            })
+            .max_by_key(|(_, chunk)| chunk.size)?;
+        self.chunks.remove(&id)
     }
 }
 
@@ -3074,6 +3494,34 @@ fn take_idle(
     gone
 }
 
+/// Takes `copy` out of the tables, as an eviction does: the next view or
+/// list asking for its memory makes a copy again (lists holding it keep
+/// it). `false` if it was in none (already gone).
+pub(crate) fn drop_copy(copy: &Arc<Shadow>) -> bool {
+    let mut gone = false;
+    {
+        let mut map = buffers();
+        for (_, entry) in map.range_mut((copy.start, 0)..=(copy.start, usize::MAX)) {
+            if entry.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, copy)) {
+                entry.shadow = None;
+                gone = true;
+            }
+        }
+    }
+    if !gone {
+        let mut loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (copy.start, copy.len);
+        if loose.get(&key).is_some_and(|s| Arc::ptr_eq(s, copy)) {
+            loose.remove(&key);
+            gone = true;
+        }
+    }
+    if gone {
+        changed();
+    }
+    gone
+}
+
 /// Remembers where the copies `gone` were, to count those made again, and
 /// returns how many there are and their bytes.
 fn note_released(gone: &[Arc<Shadow>]) -> (usize, u64, u64) {
@@ -3109,7 +3557,7 @@ pub(crate) fn release_idle(frame: u64, want: u64) -> (usize, u64) {
             copies = count,
             mb = bytes / (1 << 20),
             made_again = remade,
-            "host copies of title memory given up while memory is low"
+            "host copies of title memory given up under memory pressure"
         );
     }
     // The copies' buffers go with the last layout naming them, on the
@@ -3227,6 +3675,8 @@ pub(crate) fn near(va: u64) -> String {
     text
 }
 
+#[cfg(test)]
+mod arena_tests;
 #[cfg(test)]
 mod parallel_copy_tests;
 #[cfg(test)]
@@ -3817,7 +4267,7 @@ pub(crate) mod tests {
             arena.give_back(s);
         }
         assert_eq!(arena.chunks.len(), 1);
-        assert_eq!(arena.chunks[0].3.len(), 1, "one free run again");
+        assert_eq!(arena.chunks[&0].free.len(), 1, "one free run again");
         // Larger than a buffer: one of its own.
         let (_, _, _, d) = arena.take(CHUNK + 1, 4).unwrap();
         assert_eq!((arena.chunks.len(), d.chunk), (2, 1));
@@ -3859,6 +4309,37 @@ pub(crate) mod tests {
         assert_eq!([title(p + 20), title(p + 21), title(p + 22), title(p + PAGE + 5)], [1, 2, 3, 9]);
         assert_eq!(bytes(&copy), 0, "the snapshot goes with the last range");
         unregister(p, p as u64);
+    }
+
+    #[test]
+    fn copy_back_batches_multi_page_writes_and_preserves_untouched_bytes() {
+        let p = crate::watch::tests::pool(4);
+        let len = 4 * PAGE;
+        register(p, p as u64, len as u64);
+        let Some(copy) = find(p as u64, len as u64) else {
+            unregister(p, p as u64);
+            crate::watch::tests::free(p);
+            return;
+        };
+        copy.update(p, len);
+        copy.writing(p, len, false);
+        for page in 0..4 {
+            copy.write_host((p + page * PAGE + 128) as u64, &[0xA0 + page as u8, 0xB0]);
+            // SAFETY: distinct offset inside our pool page.
+            unsafe { ((p + page * PAGE + 4096) as *mut u8).write_volatile(0x50 + page as u8) };
+        }
+        assert_eq!(copy.copy_back(p, len), len);
+        for page in 0..4 {
+            // SAFETY: inside our pool page.
+            unsafe {
+                assert_eq!(((p + page * PAGE + 128) as *const u8).read_volatile(), 0xA0 + page as u8);
+                assert_eq!(((p + page * PAGE + 129) as *const u8).read_volatile(), 0xB0);
+                assert_eq!(((p + page * PAGE + 4096) as *const u8).read_volatile(), 0x50 + page as u8);
+            }
+        }
+        unregister(p, p as u64);
+        drop(copy);
+        crate::watch::tests::free(p);
     }
 
     /// Publishing a widened view cannot miss a source update that runs while
@@ -4297,7 +4778,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                 .SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
             list.list.SetComputeRootUnorderedAccessView(1, writer_gpu);
             list.list.Dispatch(dwords.div_ceil(64), 1, 1);
-            list.list.ResourceBarrier(&[crate::host::uav_barrier()]);
+            crate::backend::HostCommands::uav_barrier(&list);
         }
         list.keep(&root);
         list.keep(&pso);
@@ -4381,6 +4862,14 @@ void main(uint3 id : SV_DispatchThreadID) {
         };
         let base = copy.marks.expect("tracked memory gets mark bits") as usize;
         assert_eq!(copy.mark_entry(p as u64 + PAGE as u64 + 8), Some((base as u32 + 1, 8)));
+        // Held as a submission holds it, from the copy taking the pages to
+        // their copy-back: the bitmap is shared, and another test's
+        // submission refreshes every dirty copy its page tables reach,
+        // this one too, which put the title's bytes over the shader's in
+        // page 1 between the title's writes and the copy-back. A real
+        // submission ahead lands first (`flight::before_refresh`); this one
+        // has no flight to land.
+        let quiet = host().and_then(|h| h.quiet());
         copy.update(p, len);
         copy.writing(p, len, true);
         assert_eq!(copy.before.lock().unwrap().len(), 0, "no snapshot");
@@ -4395,10 +4884,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             title(PAGE + 40).write_volatile(0x11);
             title(2 * PAGE + 50).write_volatile(0x22);
         }
-        // The shaders marked pages 0 and 1. The bitmap is shared: held as a
-        // submission holds it, or another test's copy-back (or submission)
-        // can take these bits and put the pages back after the reads below.
-        let quiet = host().and_then(|h| h.quiet());
+        // The shaders marked pages 0 and 1.
         let bits = b.data as *mut u32;
         for n in [base, base + 1] {
             // SAFETY: a dword of the mapped bitmap.

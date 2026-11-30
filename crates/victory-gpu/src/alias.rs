@@ -392,6 +392,9 @@ impl PhysicalHeap {
                 Quality: 0,
             },
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            // Shaders write title buffers read through it in place
+            // (`VICTORY_PHYSICAL_RUNS`).
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
         let mut heap = None;
@@ -495,6 +498,8 @@ thread_local! {
 pub struct Tile {
     pub(crate) heap: ID3D12Heap,
     pub(crate) index: u32,
+    /// The heap's placed buffer, whose byte `index * PAGE` is the tile's.
+    pub(crate) backing: ID3D12Resource,
 }
 
 impl Tile {
@@ -510,6 +515,7 @@ impl PhysicalHeap {
         (offset.is_multiple_of(PAGE) && offset < self.len).then(|| Tile {
             heap: self._heap.clone(),
             index: (offset / PAGE) as u32,
+            backing: self.backing.clone(),
         })
     }
 }
@@ -581,33 +587,123 @@ pub(crate) fn log_unaliased() {
     tracing::info!("title memory committed without zero-copy aliasing, over the run: {}", parts.join(", "));
 }
 
-/// Aliases `[base, base + len)` onto a new write-back L0 D3D12 buffer so CPU
-/// and GPU share physical pages with zero copy.
-pub fn alias_region(base: usize, len: usize, preserve_contents: bool) -> bool {
-    static LOCK: Mutex<()> = Mutex::new(());
-    let Some(zeroed) = supported() else {
-        return false;
-    };
+/// A second mapping of title pages (`mach_vm_remap` shares them), so they
+/// stay reachable after the title's own range is remapped elsewhere. Freed
+/// on drop, with the pages if nothing else maps them any more.
+struct KeptPages {
+    at: usize,
+}
+
+impl KeptPages {
+    fn new(base: usize, len: usize) -> Option<Self> {
+        // SAFETY: a fresh reservation, released on drop.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        if at == 0 {
+            return None;
+        }
+        let kept = KeptPages { at };
+        // SAFETY: `at` is our `len`-byte allocation; `base` is committed.
+        let r = unsafe {
+            mach::remap_shared(
+                at as u64,
+                base as u64,
+                len as u64,
+                mach::VM_FLAGS_FIXED | mach::VM_FLAGS_OVERWRITE,
+            )
+        };
+        (r.msg == 0 && r.kr == 0 && r.address == at as u64).then_some(kept)
+    }
+}
+
+impl Drop for KeptPages {
+    fn drop(&mut self) {
+        // SAFETY: our allocation; only this second mapping goes.
+        unsafe { VirtualFree(self.at as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
+/// The bytes of `x` that are not zero, as a mask of whole bytes.
+fn nonzero_bytes(x: u64) -> u64 {
+    (0..8)
+        .filter(|b| (x >> (b * 8)) & 0xff != 0)
+        .fold(0, |m, b| m | 0xff << (b * 8))
+}
+
+/// After a remap: the bytes the title wrote to its old pages (`old`) after
+/// `snap` was taken from them go into `live`, the memory it now writes,
+/// unless `live` changed that byte since (a newer write). Word by word with
+/// a compare-and-swap, as the title keeps writing `live`. Returns the words
+/// changed.
+///
+/// # Safety
+/// `old` and `live` hold `snap.len()` bytes, a multiple of 8; `live` is
+/// 8-byte aligned.
+unsafe fn carry_over_lost_writes(old: *const u8, snap: &[u8], live: *mut u8) -> usize {
+    use std::sync::atomic::{AtomicU64, Ordering::{AcqRel, Acquire}};
+    let mut carried = 0;
+    for (i, s) in snap.as_chunks::<8>().0.iter().enumerate() {
+        let s = u64::from_ne_bytes(*s);
+        // SAFETY: word `i` of `old`.
+        let t = unsafe { old.cast::<u64>().add(i).read_unaligned() };
+        if t == s {
+            continue;
+        }
+        // SAFETY: word `i` of `live`, aligned; others write it only atomically
+        // or as plain stores, which the compare-and-swap sees.
+        let at = unsafe { &*live.cast::<AtomicU64>().add(i) };
+        let mut g = at.load(Acquire);
+        loop {
+            let take = nonzero_bytes(t ^ s) & !nonzero_bytes(g ^ s);
+            if take == 0 {
+                break;
+            }
+            match at.compare_exchange_weak(g, (g & !take) | (t & take), AcqRel, Acquire) {
+                Ok(_) => {
+                    carried += 1;
+                    break;
+                }
+                Err(now) => g = now,
+            }
+        }
+    }
+    carried
+}
+
+/// Creates a zero-copy title buffer by remapping `[base, base + len)` onto a
+/// D3DMetal write-back L0 buffer (`mach_vm_remap`). Refuses regions that
+/// already share physical pages with another view (`watch::aliased`) so
+/// remapping never breaks CPU aliasing.
+///
+/// # Safety
+/// `[base, base + len)` must be committed, page-aligned, owned by the caller,
+/// and stay mapped while the returned buffer lives.
+pub(crate) unsafe fn remap_title_buffer(
+    h: &crate::host::Host,
+    base: usize,
+    len: usize,
+    preserve_contents: bool,
+) -> Option<crate::backend::TitleBuffer<ID3D12Resource, crate::host::HostResidency>> {
+    let zeroed = supported()?;
     if base == 0 || len < PAGE || !base.is_multiple_of(PAGE) || !len.is_multiple_of(PAGE) {
-        return false;
+        return None;
     }
-    let Some(end) = base.checked_add(len) else {
-        return false;
-    };
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if crate::shadow::has_aliased_overlap(base as u64, end as u64) {
-        return false;
+    if crate::watch::aliased(base, len) {
+        return None;
     }
-    let Some(h) = host() else {
-        return false;
-    };
-    let Some((buffer, gpu_mem, skip)) = shared_aligned(h, len) else {
-        return false;
-    };
+    let (buffer, gpu_mem, skip) = shared_aligned(h, len)?;
+    // Memory the title already uses (a loose window) is written by its other
+    // threads while it moves: a write between the copy and the remap would
+    // land in the old pages, which the remap drops. They stay mapped at
+    // `kept` until what they took after the snapshot went over.
+    let kept = if preserve_contents { Some(KeptPages::new(base, len)?) } else { None };
+    let snap = kept.as_ref().map(|_| {
+        // SAFETY: `base` is a committed `len`-byte mapping.
+        unsafe { std::slice::from_raw_parts(base as *const u8, len) }.to_vec()
+    });
     // SAFETY: `base` and `gpu_mem` are `len`-byte owned mappings.
     unsafe {
-        if preserve_contents {
-            std::ptr::copy_nonoverlapping(base as *const u8, gpu_mem, len);
+        if let Some(snap) = &snap {
+            std::ptr::copy_nonoverlapping(snap.as_ptr(), gpu_mem, len);
         } else if !zeroed {
             std::ptr::write_bytes(gpu_mem, 0, len);
         }
@@ -624,22 +720,84 @@ pub fn alias_region(base: usize, len: usize, preserve_contents: bool) -> bool {
                 ?r,
                 "mach_vm_remap failed; keeping plain memory"
             );
-            return false;
+            return None;
+        }
+        if let (Some(kept), Some(snap)) = (&kept, &snap) {
+            let carried = carry_over_lost_writes(kept.at as *const u8, snap, gpu_mem);
+            if carried > 0 {
+                tracing::debug!(
+                    base = format_args!("{base:#x}"),
+                    len,
+                    carried,
+                    "title writes made while the memory moved carried over"
+                );
+            }
         }
     }
-    crate::host::name(&buffer, || {
-        format!("aliased title buffer {base:#x}+{len:#x}")
-    });
     // SAFETY: `buffer` is alive.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + skip as u64;
-    let shadow = crate::shadow::Shadow::new_aliased(
+    Some(crate::backend::TitleBuffer {
         buffer,
-        gpu_mem,
+        cpu: gpu_mem,
+        offset: skip as u64,
         gpu,
-        base as u64,
-        len as u64,
-        skip as u64,
-    );
+        residency: crate::host::HostResidency::default(),
+    })
+}
+
+/// Aliases `[base, base + len)` onto a zero-copy host buffer (or reuses an
+/// existing canonical buffer when `[base, base + len)` maps the same physical
+/// pages).
+pub fn alias_region(base: usize, len: usize, preserve_contents: bool) -> bool {
+    static LOCK: Mutex<()> = Mutex::new(());
+    if base == 0 || len < PAGE || !base.is_multiple_of(PAGE) || !len.is_multiple_of(PAGE) {
+        return false;
+    }
+    let Some(end) = base.checked_add(len) else {
+        return false;
+    };
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::shadow::has_aliased_overlap(base as u64, end as u64) {
+        return false;
+    }
+    match crate::shadow::canonical_aliased(base as u64, len as u64) {
+        crate::shadow::CanonicalAlias::Reuse(canonical, canonical_start) => {
+            let shadow = crate::shadow::Shadow::new_aliased_view(
+                &canonical,
+                base as u64,
+                canonical_start,
+                len as u64,
+            );
+            crate::shadow::register_aliased(shadow);
+            tracing::debug!(
+                base = format_args!("{base:#x}"),
+                canonical = format_args!("{canonical_start:#x}"),
+                len,
+                "aliased title view reusing canonical GPU buffer"
+            );
+            return true;
+        }
+        crate::shadow::CanonicalAlias::Conflict => {
+            tracing::debug!(
+                base = format_args!("{base:#x}"),
+                len,
+                "refusing second GPU buffer over partially aliased physical pages"
+            );
+            return false;
+        }
+        crate::shadow::CanonicalAlias::None => {}
+    }
+    let Some(h) = host() else {
+        return false;
+    };
+    // SAFETY: `base..end` is page-aligned, committed, and owned by the caller.
+    let Some(tb) = (unsafe { h.title_buffer(base, len, preserve_contents) }) else {
+        return false;
+    };
+    crate::host::name(&tb.buffer, || {
+        format!("aliased title buffer {base:#x}+{len:#x}")
+    });
+    let shadow = crate::shadow::Shadow::new_in_place(tb, base as u64, len as u64);
     crate::shadow::register_aliased(shadow);
     if len >= 16 << 20 {
         tracing::info!(
@@ -1054,6 +1212,79 @@ mod tests {
         assert_eq!(unsafe { alloc.ptr.read_volatile() }, 0x99);
     }
 
+    /// Bytes written at the old pages after the snapshot go over; bytes the
+    /// live memory changed since are newer and stay, also within one word.
+    #[test]
+    fn lost_writes_are_carried_over_and_newer_ones_kept() {
+        let snap: Vec<u8> = (0..32).collect();
+        let mut old = snap.clone();
+        let mut live = vec![0u64; 4];
+        // SAFETY: `live` has 32 bytes.
+        unsafe { std::ptr::copy_nonoverlapping(snap.as_ptr(), live.as_mut_ptr().cast::<u8>(), 32) };
+        let byte = |v: &[u64], i: usize| v[i / 8].to_ne_bytes()[i % 8];
+        let set = |v: &mut [u64], i: usize, b: u8| {
+            let mut w = v[i / 8].to_ne_bytes();
+            w[i % 8] = b;
+            v[i / 8] = u64::from_ne_bytes(w);
+        };
+        old[3] = 0xa3; // lost: only the old pages have it
+        old[9] = 0xa9; // written before the remap, then again after it
+        set(&mut live, 9, 0xb9);
+        old[17] = 0xb1; // two bytes of one word: one lost, one newer
+        set(&mut live, 18, 0xc2);
+        // SAFETY: three 32-byte buffers; `live` is 8-byte aligned.
+        let carried = unsafe { carry_over_lost_writes(old.as_ptr(), &snap, live.as_mut_ptr().cast::<u8>()) };
+        assert_eq!(byte(&live, 3), 0xa3);
+        assert_eq!(byte(&live, 9), 0xb9, "the write since the remap stays");
+        assert_eq!((byte(&live, 17), byte(&live, 18)), (0xb1, 0xc2));
+        assert_eq!(byte(&live, 25), 25, "untouched");
+        assert_eq!(carried, 2, "words 0 and 2 changed");
+    }
+
+    /// Live memory (a loose window) is aliased while another thread writes
+    /// it: a write that lands between the copy into the GPU buffer and the
+    /// remap must not be lost with the old pages.
+    #[test]
+    fn writes_racing_the_remap_survive_it() {
+        if !crate::watch::rosetta() || host().is_none() {
+            return;
+        }
+        let len = 16 << 20;
+        // SAFETY: a fresh allocation, released below.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(p, 0);
+        let words = len / 8;
+        let started = std::sync::Arc::new(AtomicBool::new(false));
+        let writer = {
+            let started = started.clone();
+            std::thread::spawn(move || {
+                for i in 0..words {
+                    // SAFETY: word `i` of the allocation, written by this thread only.
+                    unsafe { ((p as *mut u64).add(i)).write_volatile(i as u64 | 1 << 63) };
+                    if i == 1024 {
+                        started.store(true, Ordering::Release);
+                    }
+                    for _ in 0..40 {
+                        std::hint::spin_loop();
+                    }
+                }
+            })
+        };
+        while !started.load(Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+        assert!(alias_region(p, len, true), "alias_region failed");
+        writer.join().unwrap();
+        let lost = (0..words)
+            // SAFETY: word `i` of the allocation.
+            .filter(|&i| unsafe { ((p as *const u64).add(i)).read_volatile() } != i as u64 | 1 << 63)
+            .count();
+        unalias_region(p);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+        assert_eq!(lost, 0, "words written during the remap were lost");
+    }
+
     #[test]
     fn aliased_memory_supports_virtual_query_and_write_guard() {
         if !crate::watch::rosetta() {
@@ -1150,5 +1381,126 @@ mod tests {
         drop(shadow);
         // SAFETY: querying device health.
         assert!(unsafe { h.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    #[test]
+    fn aliased_views_of_same_physical_pages_share_one_canonical_buffer() {
+        use windows::core::Interface;
+        if !crate::watch::rosetta() || host().is_none() {
+            return;
+        }
+        let len = 2 * PAGE;
+        // SAFETY: allocating two independent `2 * PAGE` regions for test.
+        let (a, b) = unsafe {
+            (
+                VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+                    .cast::<u8>(),
+                VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+                    .cast::<u8>(),
+            )
+        };
+        assert!(!a.is_null() && !b.is_null());
+        assert!(alias_region(a as usize, len, true));
+        for k in 0..2 {
+            crate::watch::title_memory_aliased(
+                b as usize + k * PAGE,
+                &[a as usize + k * PAGE],
+            );
+        }
+        assert!(alias_region(b as usize, len, true));
+        let sa = crate::shadow::find(a as u64, 64).expect("canonical shadow");
+        let sb = crate::shadow::find(b as u64, 64).expect("aliased view shadow");
+        assert_eq!(sa.buffer.as_raw(), sb.buffer.as_raw());
+        assert_eq!(sa.gpu(a as u64 + 128), sb.gpu(b as u64 + 128));
+        assert_eq!(sa.offset(a as u64 + 128), sb.offset(b as u64 + 128));
+
+        assert!(unalias_region(b as usize));
+        assert!(unalias_region(a as usize));
+        drop(sb);
+        drop(sa);
+        crate::watch::title_memory_remapped(b as usize, len);
+        crate::watch::title_memory_remapped(a as usize, len);
+        // SAFETY: allocated with `VirtualAlloc`.
+        unsafe {
+            VirtualFree(b.cast(), 0, MEM_RELEASE);
+            VirtualFree(a.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn partial_physical_alias_overlap_refuses_second_gpu_buffer() {
+        if !crate::watch::rosetta() || host().is_none() {
+            return;
+        }
+        // SAFETY: allocating `PAGE` and `2 * PAGE` regions for test.
+        let (a, c) = unsafe {
+            (
+                VirtualAlloc(
+                    std::ptr::null(),
+                    PAGE,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+                .cast::<u8>(),
+                VirtualAlloc(
+                    std::ptr::null(),
+                    2 * PAGE,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+                .cast::<u8>(),
+            )
+        };
+        assert!(!a.is_null() && !c.is_null());
+        assert!(alias_region(a as usize, PAGE, true));
+        crate::watch::title_memory_aliased(c as usize, &[a as usize]);
+        assert!(!alias_region(c as usize, 2 * PAGE, true));
+
+        assert!(unalias_region(a as usize));
+        crate::watch::title_memory_remapped(c as usize, 2 * PAGE);
+        crate::watch::title_memory_remapped(a as usize, PAGE);
+        // SAFETY: allocated with `VirtualAlloc`.
+        unsafe {
+            VirtualFree(c.cast(), 0, MEM_RELEASE);
+            VirtualFree(a.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn remap_title_buffer_skips_pre_aliased_region() {
+        let Some(h) = host() else {
+            return;
+        };
+        // SAFETY: allocating two `PAGE` regions for test.
+        let (a, b) = unsafe {
+            (
+                VirtualAlloc(
+                    std::ptr::null(),
+                    PAGE,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+                .cast::<u8>(),
+                VirtualAlloc(
+                    std::ptr::null(),
+                    PAGE,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+                .cast::<u8>(),
+            )
+        };
+        assert!(!a.is_null() && !b.is_null());
+        crate::watch::title_memory_aliased(b as usize, &[a as usize]);
+        // SAFETY: valid test allocation.
+        assert!(unsafe { remap_title_buffer(h, a as usize, PAGE, true) }.is_none());
+
+        crate::watch::title_memory_remapped(b as usize, PAGE);
+        crate::watch::title_memory_remapped(a as usize, PAGE);
+        // SAFETY: allocated with `VirtualAlloc`.
+        unsafe {
+            VirtualFree(b.cast(), 0, MEM_RELEASE);
+            VirtualFree(a.cast(), 0, MEM_RELEASE);
+        }
     }
 }

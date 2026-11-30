@@ -65,6 +65,11 @@ pub enum Atom {
     OpaquePair(Value, Value),
     /// A constant mask other than all lanes or none.
     Constant(u64),
+    /// The dispatch runs this lane: EXEC on entry in a compute program whose
+    /// dispatch may end in a part of a group ([`structure_limited`]). The
+    /// console starts only the threads the dispatch counts; the other lanes
+    /// of the last wave are there with their EXEC bit clear.
+    Dispatched,
 }
 
 /// Reduced ordered binary decision diagrams over [`Atom`]s.
@@ -73,7 +78,14 @@ pub struct Bools {
     /// (variable, low, high); nodes 0 and 1 are the constants.
     nodes: Vec<(u32, Bool, Bool)>,
     unique: Map<(u32, Bool, Bool), Bool>,
-    memo: Map<(Bool, Bool, Bool), Bool>,
+    /// `ite`'s computed table: `(f, g, h, result)` per slot, direct-mapped,
+    /// allocated on first use. Slot `[0; 4]` is empty: `ite` never stores
+    /// `f == FALSE`.
+    memo: Vec<[u32; 4]>,
+    /// Its size is `1 << memo_bits` slots.
+    memo_bits: u32,
+    /// Results stored since it last grew.
+    memo_stores: usize,
     atoms: Vec<Atom>,
     /// Reverse-postorder index of the block that defines each atom.
     born: Vec<usize>,
@@ -153,9 +165,15 @@ const TERMINAL: u32 = u32::MAX;
 const MAX_NODES: usize = 1 << 21;
 /// Case splits [`Bools::meet`] makes before it gives up.
 const MAX_MEET: usize = 1 << 16;
-/// Cap the `ite` memo table so complex shaders cannot trigger multi-tens-of-MB
-/// HashMap resizes (e.g. 35 MB at 2^21 buckets) under concurrent compilation.
-const MAX_MEMO: usize = 1 << 18;
+/// `ite`'s computed table is direct-mapped, as BDD packages keep one: a new
+/// result replaces the one entry in its slot. It starts at `2^MEMO_MIN_BITS`
+/// slots (16 bytes each) and doubles, up to `2^MEMO_MAX_BITS` (16 MB), each
+/// time it has stored twice its size. Clearing a whole hash map when it
+/// filled up (2^18 entries) threw away every result at once, and the
+/// recursion then recomputed them: single compute shaders took 3 to 8 s
+/// (M5 Max, 29 November 2026).
+const MEMO_MIN_BITS: u32 = 12;
+const MEMO_MAX_BITS: u32 = 20;
 
 impl Bools {
     fn new() -> Self {
@@ -165,7 +183,9 @@ impl Bools {
                 (TERMINAL, Bool::TRUE, Bool::TRUE),
             ],
             unique: Map::default(),
-            memo: Map::default(),
+            memo: Vec::new(),
+            memo_bits: 0,
+            memo_stores: 0,
             atoms: Vec::new(),
             born: Vec::new(),
             ids: Map::default(),
@@ -241,6 +261,24 @@ impl Bools {
         }
     }
 
+    fn memo_slot(f: u32, g: u32, h: u32, bits: u32) -> usize {
+        let k = (u64::from(f) | u64::from(g) << 32).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ u64::from(h).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+        (k.wrapping_mul(0x517c_c1b7_2722_0a95) >> (64 - bits)) as usize
+    }
+
+    /// Doubles the computed table, keeping its entries.
+    fn memo_grow(&mut self) {
+        let bits = self.memo_bits + 1;
+        let mut memo = vec![[0; 4]; 1 << bits];
+        for e in self.memo.iter().filter(|e| e[0] != 0) {
+            memo[Self::memo_slot(e[0], e[1], e[2], bits)] = *e;
+        }
+        self.memo = memo;
+        self.memo_bits = bits;
+        self.memo_stores = 0;
+    }
+
     fn ite(&mut self, f: Bool, g: Bool, h: Bool) -> Bool {
         if self.overflow {
             return Bool::FALSE;
@@ -254,8 +292,13 @@ impl Bools {
         if (g, h) == (Bool::TRUE, Bool::FALSE) {
             return f;
         }
-        if let Some(&r) = self.memo.get(&(f, g, h)) {
-            return r;
+        if self.memo.is_empty() {
+            self.memo = vec![[0; 4]; 1 << MEMO_MIN_BITS];
+            self.memo_bits = MEMO_MIN_BITS;
+        }
+        let [mf, mg, mh, mr] = self.memo[Self::memo_slot(f.0, g.0, h.0, self.memo_bits)];
+        if (mf, mg, mh) == (f.0, g.0, h.0) {
+            return Bool(mr);
         }
         let top = |b: Bool| self.nodes[b.0 as usize].0;
         let v = top(f).min(top(g)).min(top(h));
@@ -264,10 +307,13 @@ impl Bools {
         let hi = self.ite(f1, g1, h1);
         let r = self.mk(v, lo, hi);
         if !self.overflow {
-            if self.memo.len() >= MAX_MEMO {
-                self.memo.clear();
+            // The recursion may have grown the table: the slot is looked up again.
+            let slot = Self::memo_slot(f.0, g.0, h.0, self.memo_bits);
+            self.memo[slot] = [f.0, g.0, h.0, r.0];
+            self.memo_stores += 1;
+            if self.memo_stores > 2 << self.memo_bits && self.memo_bits < MEMO_MAX_BITS {
+                self.memo_grow();
             }
-            self.memo.insert((f, g, h), r);
         }
         r
     }
@@ -452,6 +498,8 @@ pub struct Structured {
     pub bools: Bools,
     /// Every lane follows the console wave through the blocks.
     pub(crate) literal: bool,
+    /// EXEC on entry holds the lanes the dispatch runs ([`structure_limited`]).
+    pub(crate) limited: bool,
     /// The incoming lane predicates of each literal mask join.
     pub(crate) mask_inputs: Map<Key, Vec<Bool>>,
     /// SCC values computed by votes over a mask in literal mode.
@@ -526,6 +574,14 @@ pub fn killing(program: &Program) -> Result<Structured, ShaderError> {
     structure_as(program, false)
 }
 
+/// [`structure`] for a compute program whose dispatch may end in a part of
+/// a group: EXEC on entry holds the lanes the dispatch runs
+/// ([`Atom::Dispatched`]) instead of every lane, and every mask derived from
+/// it carries that.
+pub fn structure_limited(program: &Program) -> Result<Structured, ShaderError> {
+    structure_with(program, true, true)
+}
+
 /// Builds the whole-wave form with the console's EXEC at each vector use.
 pub(crate) fn split_literal(program: &Program) -> Result<Structured, ShaderError> {
     let mut l = Lanes::new(program, true)?;
@@ -535,7 +591,16 @@ pub(crate) fn split_literal(program: &Program) -> Result<Structured, ShaderError
 }
 
 fn structure_as(program: &Program, helpers: bool) -> Result<Structured, ShaderError> {
+    structure_with(program, helpers, false)
+}
+
+fn structure_with(
+    program: &Program,
+    helpers: bool,
+    limited: bool,
+) -> Result<Structured, ShaderError> {
     let mut l = Lanes::new(program, false)?;
+    l.limited = limited;
     if !helpers {
         l.kills.clear();
     }
@@ -558,6 +623,8 @@ type Key = (Value, Value);
 struct Lanes<'a> {
     p: &'a Program,
     literal: bool,
+    /// EXEC on entry holds the lanes the dispatch runs ([`structure_limited`]).
+    limited: bool,
     pair_joins: Map<Key, Vec<Key>>,
     order: Vec<usize>,
     /// Reverse-postorder index per block.
@@ -696,6 +763,7 @@ impl<'a> Lanes<'a> {
         let mut l = Lanes {
             p,
             literal,
+            limited: false,
             pair_joins: Map::default(),
             order,
             index,
@@ -803,7 +871,12 @@ impl<'a> Lanes<'a> {
             } else {
                 lo
             };
-            self.masks.insert((lo, hi), Bool::TRUE);
+            let entry = if self.limited {
+                self.b.atom(Atom::Dispatched, 0)
+            } else {
+                Bool::TRUE
+            };
+            self.masks.insert((lo, hi), entry);
             self.active.insert(lo);
         }
         let mut execs: Vec<Vec<Option<Bool>>> =
@@ -994,6 +1067,7 @@ impl<'a> Lanes<'a> {
         });
         Ok(Structured {
             literal: self.literal,
+            limited: self.limited,
             mask_inputs,
             scc_votes: self.scc_votes,
             masks: words.clone().map(|(&(lo, _), &m)| (lo, m)).collect(),
@@ -1059,6 +1133,17 @@ impl<'a> Lanes<'a> {
         if let Some(&m) = self.other.get(&k) {
             return (m, false);
         }
+        // A scalar pair can be parked in two VGPR lanes and restored one
+        // dword at a time. The spill pass turns these into scalar moves.
+        // Recover the original lane predicate only when the two words
+        // still come from the same known mask, in their original order.
+        if self.p.wave64 {
+            let source = (self.move_source(k.0), self.move_source(k.1));
+            if source != k && let Some(&m) = self.masks.get(&source) {
+                self.masks.insert(k, m);
+                return (m, true);
+            }
+        }
         let p = self.p;
         let restored = (
             self.restored.get(&k.0).copied(),
@@ -1104,6 +1189,20 @@ impl<'a> Lanes<'a> {
         };
         cache.insert(k, m);
         (m, derived)
+    }
+
+    fn move_source(&self, mut value: Value) -> Value {
+        while let Some(&(b, i)) = self.defs.get(&value) {
+            let inst = &self.p.blocks[b].insts[i];
+            let [(Reg::S(_), source)] = inst.reads.as_slice() else {
+                break;
+            };
+            if inst.name() != "s_mov_b32" {
+                break;
+            }
+            value = *source;
+        }
+        value
     }
 
     /// A mask joined by phis at a block entry, and whether a mask coming in
@@ -1624,6 +1723,53 @@ mod tests {
     /// `exp null done vm`: a pixel program's end with no color output.
     const EXP_NULL_DONE: [u32; 2] = [0xF800_1890, 0x0000_0000];
 
+    /// In the limited form EXEC on entry holds the lanes the dispatch runs:
+    /// a vector instruction under it is guarded by that, one under a mask
+    /// the program sets to all lanes is not, and one under the saved EXEC
+    /// again is.
+    #[test]
+    fn exec_on_entry_holds_the_dispatched_lanes_in_the_limited_form() {
+        let words = [
+            0x7E02_0281, // v_mov_b32 v1, 1 (EXEC on entry)
+            0xBE8C_037E, // s_mov_b32 s12, exec_lo
+            0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+            0x7E04_0282, // v_mov_b32 v2, 2 (every lane)
+            0xBEFE_030C, // s_mov_b32 exec_lo, s12
+            0x7E06_0283, // v_mov_b32 v3, 3 (EXEC on entry again)
+            S_ENDPGM,
+        ];
+        let p = build(&words, false);
+        let text: Vec<String> = p.blocks[0]
+            .insts
+            .iter()
+            .map(|i| i.machine.text(false))
+            .collect();
+        assert_eq!(
+            text[..6],
+            [
+                "v_mov_b32 v1, 1",
+                "s_mov_b32 s12, exec_lo",
+                "s_mov_b32 exec_lo, -1",
+                "v_mov_b32 v2, 2",
+                "s_mov_b32 exec_lo, s12",
+                "v_mov_b32 v3, 3",
+            ]
+        );
+        let plain = structure(&p).unwrap();
+        assert_eq!(guarded(&plain), 0, "every lane runs, as EXEC says");
+        let limited = structure_limited(&p).unwrap();
+        let guards = &limited.guards[0];
+        let dispatched = |g: Option<Bool>| {
+            g.is_some_and(|g| {
+                limited.bools.node(g) == Some((Atom::Dispatched, Bool::FALSE, Bool::TRUE))
+            })
+        };
+        assert!(dispatched(guards[0]), "under EXEC on entry");
+        assert_eq!(guards[3], None, "under EXEC set to every lane");
+        assert!(dispatched(guards[5]), "under the saved EXEC");
+        assert_eq!(guarded(&limited), 2);
+    }
+
     /// A loop that leaves through `s_andn2 X, X, exec` and its SCC to a
     /// program end with no output (a pixel program that only writes
     /// through atomics), which gives EXEC back the mask saved before the
@@ -1877,6 +2023,32 @@ mod tests {
         };
         assert!(matches!(s.bools.support(when)[..], [Atom::Uniform(_)]));
         assert_eq!(guarded(&s), 0);
+    }
+
+    #[test]
+    fn split_scalar_copies_across_a_branch_preserve_both_words_of_a_wave64_mask() {
+        for (high, intact) in [(0xBE83_036B, true), (0xBE83_036A, false)] {
+            let p = build(
+                &[
+                    0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+                    0xBE84_046A, // s_mov_b64 s[4:5], vcc
+                    0xBF06_0100, // s_cmp_eq_u32 s0, s1
+                    0xBF85_0004, // s_cbranch_scc1 -> join at 32
+                    0xBE82_036A, // s_mov_b32 s2, vcc_lo
+                    high,        // s_mov_b32 s3, vcc_hi (or vcc_lo)
+                    0xBE84_0302, // s_mov_b32 s4, s2
+                    0xBE85_0303, // s_mov_b32 s5, s3
+                    0xBEFE_0404, // s_mov_b64 exec, s[4:5]
+                    0x7E02_0280, // v_mov_b32 v1, 0
+                    S_ENDPGM,
+                ],
+                true,
+            );
+            let s = structure(&p).unwrap();
+            let compare = p.blocks[0].insts[0].write(Reg::S(VCC)).unwrap();
+            let restored = p.blocks[2].insts[0].write(Reg::S(EXEC)).unwrap();
+            assert_eq!(s.masks[&restored] == s.masks[&compare], intact);
+        }
     }
 
     #[test]

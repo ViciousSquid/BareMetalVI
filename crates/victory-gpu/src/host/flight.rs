@@ -80,6 +80,57 @@ fn async_submit_env() -> bool {
     std::env::var_os("VICTORY_ASYNC_SUBMIT").is_some_and(|v| v == "1")
 }
 
+/// Maximum number of submissions allowed in flight simultaneously under
+/// `VICTORY_PREP_AHEAD` (`VICTORY_MAX_FLIGHTS`, default `2`, clamped to
+/// `2..=MAX_FLIGHTS_CAP`).
+pub(crate) fn max_flights() -> usize {
+    #[cfg(test)]
+    {
+        let n = TEST_MAX_FLIGHTS.load(Ordering::Acquire);
+        if n > 0 {
+            return n.clamp(2, super::MAX_FLIGHTS_CAP);
+        }
+    }
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let n = std::env::var("VICTORY_MAX_FLIGHTS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(2)
+            .clamp(2, super::MAX_FLIGHTS_CAP);
+        if n > 2 {
+            tracing::info!(
+                max_flights = n,
+                "deep multi-flight GPU pipelining enabled (VICTORY_MAX_FLIGHTS)"
+            );
+        }
+        n
+    })
+}
+
+#[cfg(test)]
+static TEST_MAX_FLIGHTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+fn with_max_flights<R>(limit: usize, f: impl FnOnce() -> R) -> R {
+    struct Reset(usize);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            if let Some(h) = super::host() {
+                h.finish_flight_now();
+            }
+            TEST_MAX_FLIGHTS.store(self.0, Ordering::Release);
+        }
+    }
+    if let Some(h) = super::host() {
+        h.finish_flight_now();
+    }
+    let prev = TEST_MAX_FLIGHTS.swap(limit, Ordering::AcqRel);
+    let _reset = Reset(prev);
+    f()
+}
+
 #[cfg(test)]
 static TEST_FLIGHT1: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 #[cfg(test)]
@@ -344,6 +395,7 @@ pub(crate) enum Early {
     /// Unordered views are made again.
     Remake,
     /// The shared UAV barrier lists are needed.
+    #[allow(dead_code)]
     Barriers,
     /// A shader-visible heap is made and filled (`Host::quiet`).
     Quiet,
@@ -359,13 +411,18 @@ pub(crate) enum Early {
     /// may mark).
     Overlap,
     /// `VICTORY_PREP_AHEAD=ranges`: the new flight reads title memory on
-    /// the CPU (a fill from what the one in the air writes, or host work).
+    /// the CPU (a fill or texture staging that overlaps writes, or host work).
     CpuRead,
 }
 
 /// [`AHEAD`]'s slots: flights prepared while one was in the air, of them
 /// launched while it still was, then one per [`Early`].
 const AHEAD_SLOTS: usize = 2 + Early::CpuRead as usize + 1;
+
+/// Fence-wait microseconds incurred by preparation, indexed by the early
+/// landing reason. Copy-back and callbacks after the fence are excluded.
+#[cfg(feature = "diagnostics")]
+static AHEAD_WAIT_US: [AtomicU64; AHEAD_SLOTS - 2] = [const { AtomicU64::new(0) }; AHEAD_SLOTS - 2];
 
 /// Preparations behind a flight that was not quiet but whose writes were
 /// known (`VICTORY_PREP_AHEAD=ranges`), since the last frame report.
@@ -433,6 +490,14 @@ impl Writes {
         self.marks = true;
     }
 
+    /// Unions `other` into `self` (call [`Self::behind`] or [`Self::seal`] before querying).
+    fn merge(&mut self, other: &Self) {
+        self.spans.extend_from_slice(&other.spans);
+        self.whole.extend(&other.whole);
+        self.written.extend(&other.written);
+        self.marks |= other.marks;
+    }
+
     /// Sorts and merges the spans.
     fn seal(&mut self) {
         self.spans.sort_unstable();
@@ -458,8 +523,12 @@ impl Writes {
     fn behind(&self) -> Self {
         let mut w = self.clone();
         if w.marks {
-            for (copy, from, len) in crate::shadow::mark_owner_extents() {
-                w.whole(copy, from, from + len);
+            for (copy, from, len, aliased_only) in crate::shadow::mark_owner_extents() {
+                if aliased_only {
+                    w.span(from, from + len);
+                } else {
+                    w.whole(copy, from, from + len);
+                }
             }
         }
         w.seal();
@@ -467,30 +536,43 @@ impl Writes {
     }
 }
 
+/// Whether refreshing any range in `ranges` of copy `copy` conflicts with the
+/// flight currently in the air (`AHEAD_OF`).
+pub(crate) fn conflicts_refresh(copy: usize, ranges: &[(usize, usize)]) -> bool {
+    AHEAD_OF.with(|w| {
+        w.borrow().as_ref().is_some_and(|w| {
+            w.whole.contains(&copy)
+                || ranges.iter().any(|&(from, to)| w.overlaps(from, to))
+        })
+    })
+}
+
+/// Whether declaring a GPU write on `[address, address + len)` of copy `copy`
+/// conflicts with the flight currently in the air (`AHEAD_OF`).
+pub(crate) fn conflicts_gpu_write(copy: usize, address: usize, len: usize) -> bool {
+    AHEAD_OF.with(|w| {
+        w.borrow().as_ref().is_some_and(|w| {
+            w.whole.contains(&copy)
+                || w.written.contains(&copy)
+                || w.overlaps(address, address.saturating_add(len))
+        })
+    })
+}
+
 /// Before a preparation refreshes `[address, address + len)` of copy
 /// `copy`: lands the flight in the air first if it writes there.
+#[allow(dead_code)]
 pub(crate) fn before_refresh(copy: usize, address: usize, len: usize) {
-    let hit = AHEAD_OF.with(|w| {
-        w.borrow().as_ref().is_some_and(|w| {
-            w.whole.contains(&copy) || w.overlaps(address, address.saturating_add(len))
-        })
-    });
-    if hit {
+    if conflicts_refresh(copy, &[(address, address.saturating_add(len))]) {
         land_ahead(Early::Overlap);
     }
 }
 
 /// Before a preparation declares that its shaders write
 /// `[address, address + len)` of copy `copy` (`Shadow::writing`).
+#[allow(dead_code)]
 pub(crate) fn before_gpu_write(copy: usize, address: usize, len: usize) {
-    let hit = AHEAD_OF.with(|w| {
-        w.borrow().as_ref().is_some_and(|w| {
-            w.whole.contains(&copy)
-                || w.written.contains(&copy)
-                || w.overlaps(address, address.saturating_add(len))
-        })
-    });
-    if hit {
+    if conflicts_gpu_write(copy, address, len) {
         land_ahead(Early::Overlap);
     }
 }
@@ -508,6 +590,33 @@ pub(crate) fn before_cpu_read(range: Option<(usize, usize)>) {
     }
 }
 
+/// Lands a flight before texture staging reads bytes that its copy-back can
+/// change. A heap's texture selection is made later, including its clean
+/// tracker checks, so a heap walk must happen after potential writes land.
+pub(super) fn before_texture_uploads(
+    has_heaps: bool,
+    textures: &[(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)],
+) -> bool {
+    let hit = AHEAD_OF.with(|w| {
+        w.borrow().as_ref().is_some_and(|writes| {
+            !writes.spans.is_empty()
+                && (has_heaps
+                    || textures.iter().any(|(staging, _)| {
+                        let (address, len) = staging.memory_range();
+                        writes.overlaps(address, address.saturating_add(len))
+                            || crate::watch::alias_pages(address, len).into_iter().any(|page| {
+                                let from = page * crate::watch::PAGE;
+                                writes.overlaps(from, from.saturating_add(crate::watch::PAGE))
+                            })
+                    }))
+        })
+    });
+    if hit {
+        land_ahead(Early::CpuRead);
+    }
+    hit
+}
+
 /// Lands the flights in the air first if this thread prepares one behind
 /// them and `why` needs the GPU done with them; nothing otherwise.
 pub(crate) fn land_ahead(why: Early) {
@@ -522,7 +631,7 @@ pub(crate) fn land_ahead(why: Early) {
         AHEAD[2 + why as usize].fetch_add(1, Ordering::Relaxed);
         PREPARING_AHEAD.with(|c| c.set(None));
         AHEAD_OF.with(|w| w.borrow_mut().take());
-        host.finish_flight_locked(submitted, None, None);
+        host.finish_flight_locked_for(submitted, None, None, Some(why));
     }
 }
 
@@ -575,10 +684,46 @@ pub(crate) fn prep_ahead_enabled() -> bool {
 /// its pending ranges (`Shadow::update_ranges` syncs only bytes in pending
 /// ranges into the snapshot).
 ///
-/// shortcut: a texture over memory the flight's shaders write is brought up
-/// from title memory, which its landing writes: a texture the preparation
-/// brings up there is the bytes from before the flight, one submission late,
-/// as one written in the same submission already is (`bindless::uploads`).
+/// Texture uploads also wait when their source could change at landing
+/// ([`before_texture_uploads`]).
+///
+/// `VICTORY_SYNC_EARLY=1` (off by default): before a submission waits for
+/// the one in flight to land (Wait-Before-Prep), the descriptors the title
+/// wrote into its heaps are mirrored (`descriptor::sync_heaps`, ~24 ms a
+/// frame in the world, run I) while that one still runs on the GPU, so the
+/// submit worker waits that much less after it. The preparation syncs again
+/// after the landing, for what the title wrote meanwhile and the views the
+/// landing made (`descriptor::make_read`), which then costs little.
+///
+/// As with `VICTORY_PREP_AHEAD=1`, which syncs heaps behind a quiet flight:
+/// on the console the title does not change descriptors that work it
+/// submitted reads until that work's fence moves, which is at its landing,
+/// so the slots a sync rewrites are none the flight in the air reads.
+pub(crate) fn sync_early_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SYNC_EARLY.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_SYNC_EARLY");
+        if on {
+            tracing::info!("heap views synced while the last host submission runs (VICTORY_SYNC_EARLY=1)");
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`sync_early_enabled`] on this test's thread.
+    static TEST_SYNC_EARLY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Heap syncs done while the last flight ran ([`sync_early_enabled`]) and
+/// their microseconds, since the last frame report.
+static SYNCED_EARLY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 pub(crate) fn prep_ranges_enabled() -> bool {
     #[cfg(test)]
     match TEST_PREP_AHEAD.load(Ordering::Acquire) {
@@ -598,6 +743,10 @@ pub(crate) fn log_frame(frames: f64) {
     let (flights, us) = take_flight_times();
     let worker = crate::queue::take_worker_us();
     let ahead = AHEAD.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
+    #[cfg(feature = "diagnostics")]
+    let ahead_wait = AHEAD_WAIT_US
+        .each_ref()
+        .map(|a| a.swap(0, Ordering::Relaxed));
     if flights == 0 {
         return;
     }
@@ -611,6 +760,15 @@ pub(crate) fn log_frame(frames: f64) {
         ms(worker),
         unasked + idle_preparing,
     );
+    let [early, early_us] = SYNCED_EARLY.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
+    if sync_early_enabled() {
+        tracing::info!(
+            "heap views synced while the last host submission ran, per frame: {:.1} syncs, {:.1} ms \
+             (VICTORY_SYNC_EARLY=1)",
+            early as f64 / frames,
+            early_us as f64 / 1e3 / frames,
+        );
+    }
     if prep_ahead_enabled() {
         let per = |n: u64| n as f64 / frames;
         let p = PROBE.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
@@ -650,6 +808,21 @@ pub(crate) fn log_frame(frames: f64) {
             per(ahead[10]),
             per(ahead[11]),
         );
+        #[cfg(feature = "diagnostics")]
+        {
+            let title_copy = ahead_wait[Early::TitleCopy as usize];
+            let buffer_overlap = ahead_wait[Early::Overlap as usize];
+            let cpu_read = ahead_wait[Early::CpuRead as usize];
+            let other = ahead_wait.iter().sum::<u64>() - title_copy - buffer_overlap - cpu_read;
+            tracing::info!(
+                "prep-ahead GPU fence wait ms/frame: title copies {:.2}, overlapping buffer work {:.2}, \
+                 CPU reads {:.2}, other {:.2}",
+                ms(title_copy),
+                ms(buffer_overlap),
+                ms(cpu_read),
+                ms(other),
+            );
+        }
     }
 }
 
@@ -785,7 +958,13 @@ fn overlaps(a: &mut [(usize, usize)], b: &mut [(usize, usize)]) -> bool {
 fn probe_compare(landed: &Landed, asked: &[(usize, usize, usize)]) {
     use NotQuiet as N;
     let bit = |r: N| landed.reasons & (1 << r as u8) != 0;
-    let ranges_only = landed.reasons & !((1 << N::Declared as u8) | (1 << N::Marks as u8) | (1 << N::BottomOfPipe as u8)) == 0;
+    let ranges_only = landed.reasons
+        & !((1 << N::Declared as u8)
+            | (1 << N::Marks as u8)
+            | (1 << N::BottomOfPipe as u8)
+            | (1 << N::Textures as u8)
+            | (1 << N::Uploads as u8))
+        == 0;
     let mut refreshed: Vec<(usize, usize)> = asked.iter().map(|&(_, a, n)| (a, n)).collect();
     let clean_known = !overlaps(&mut refreshed, &mut landed.wrote.clone());
     let mut actual: Vec<(usize, usize)> = landed.wrote.iter().chain(&landed.marked).copied().collect();
@@ -815,6 +994,8 @@ pub(super) fn probe_counts() -> Vec<u64> {
 
 struct InFlight {
     fence_value: u64,
+    queue_fence_value: u64,
+    is_async: bool,
     segments: Vec<Arc<HostList>>,
     /// Copies whose pages it armed for its shaders' undeclared writes
     /// ([`arm_undeclared`]), disarmed once it has landed.
@@ -835,6 +1016,9 @@ struct InFlight {
     /// Not quiet, but what its landing writes is known
     /// (`VICTORY_PREP_AHEAD=ranges`).
     writes: Option<Writes>,
+    /// Flight slot index (`0..MAX_FLIGHTS_CAP`) owning this submission's
+    /// upload pool, barrier lists, and end-of-submission mark.
+    slot: usize,
 }
 
 // SAFETY: Every field is `Send` (D3D12 objects are free-threaded; `HostList`
@@ -850,7 +1034,17 @@ impl Host {
     /// ([`prep_ahead_enabled`]), at most two in flight.
     /// Falls back to synchronous execution when Flight-1 is disabled or when
     /// per-submission diagnostics tracing is active on this frame.
+    #[cfg(test)]
     pub(crate) fn execute_flight1(&self, segments: Vec<Arc<HostList>>, barrier_before: Vec<bool>) {
+        self.execute_flight1_on(segments, barrier_before, false);
+    }
+
+    pub(crate) fn execute_flight1_on(
+        &self,
+        segments: Vec<Arc<HostList>>,
+        barrier_before: Vec<bool>,
+        use_async_queue: bool,
+    ) {
         if segments.is_empty() {
             return;
         }
@@ -867,27 +1061,45 @@ impl Host {
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let _holding = Holding::enter();
         let ahead = prep_ahead_enabled();
+        let limit = max_flights();
+        let mut slot = 0usize;
         if ahead {
-            // At most two in flight: the older of two lands first.
-            let front = {
-                let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
-                (state.flights.len() >= 2).then(|| state.flights[0].fence_value)
-            };
-            if let Some(v) = front {
+            // Sliding window: keep fewer than `limit` flights in the air and
+            // ensure `slot` is free before reusing its upload/barrier/mark pool.
+            loop {
+                let next_slot = ((*submitted + 1) as usize) % limit;
+                let front = {
+                    let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+                    let full = state.flights.len() >= limit;
+                    let slot_busy = state.flights.iter().any(|f| f.slot == next_slot);
+                    (full || slot_busy).then(|| state.flights[0].fence_value)
+                };
+                let Some(v) = front else {
+                    slot = next_slot;
+                    break;
+                };
                 self.finish_flight_locked(&mut submitted, Some(v), None);
             }
         }
-        // Behind one quiet at landing, or (`VICTORY_PREP_AHEAD=ranges`) one
-        // whose writes are known: what the preparation must keep off.
+        // Behind all flights in the air when every one is quiet at landing or
+        // (`VICTORY_PREP_AHEAD=ranges`) has known writes: union what the
+        // preparation must keep off.
         let (behind, ahead_of) = if ahead {
             let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
-            match state.flights.front() {
-                Some(f) if state.flights.len() == 1 && f.quiet => (true, None),
-                Some(f) if state.flights.len() == 1 => match &f.writes {
-                    Some(w) => (true, Some(w.behind())),
-                    None => (false, None),
-                },
-                _ => (false, None),
+            if state.flights.is_empty() {
+                (false, None)
+            } else if state.flights.iter().all(|f| f.quiet) {
+                (true, None)
+            } else if state.flights.iter().all(|f| f.quiet || f.writes.is_some()) {
+                let mut combined = Writes::default();
+                for f in &state.flights {
+                    if let Some(w) = &f.writes {
+                        combined.merge(w);
+                    }
+                }
+                (true, Some(combined.behind()))
+            } else {
+                (false, None)
             }
         } else {
             (false, None)
@@ -896,9 +1108,17 @@ impl Host {
             if ahead && self.has_in_flight() {
                 AHEAD[2 + Early::NotQuiet as usize].fetch_add(1, Ordering::Relaxed);
             }
+            // `VICTORY_SYNC_EARLY=1`: what the title wrote into its heaps is
+            // mirrored while Flight N-1 still runs, not after it landed.
+            if sync_early_enabled() && self.has_in_flight() {
+                let started = std::time::Instant::now();
+                crate::descriptor::sync_heaps();
+                SYNCED_EARLY[0].fetch_add(1, Ordering::Relaxed);
+                SYNCED_EARLY[1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
             // Wait-Before-Prep: drain Flight N-1 completely before Flight N
-            // touches any shared Shadow, descriptor heap, upload staging
-            // pool, or Mark buffer.
+            // touches any shared Shadow, upload staging pool, or Mark
+            // buffer (and, without `VICTORY_SYNC_EARLY`, descriptor heap).
             self.finish_flight_locked(&mut submitted, None, None);
         }
         let landed = std::time::Instant::now();
@@ -919,7 +1139,7 @@ impl Host {
         }
         let prep = {
             let run_refs: Vec<&HostList> = segments.iter().map(|s| &**s).collect();
-            self.prepare_submission(next, &run_refs, &barrier_before, false)
+            self.prepare_submission(next, slot, &run_refs, &barrier_before, false)
         };
         if probing {
             let asked = PROBE_ASKED.with(|p| p.borrow_mut().take()).unwrap_or_default();
@@ -935,7 +1155,7 @@ impl Host {
         if behind && segments.iter().any(|s| s.marks_writes()) {
             land_ahead(Early::Marks);
         }
-        if behind && self.has_in_flight() && self.mark_for(next + 1).is_none() {
+        if behind && self.has_in_flight() && self.mark_for_slot(slot).is_none() {
             land_ahead(Early::NoMark);
         }
         PREPARING_AHEAD.with(|c| c.set(None));
@@ -947,7 +1167,7 @@ impl Host {
 
         let mut native_boundaries = prep.native_boundaries;
         let fence_value = *submitted + 1;
-        let mark = self.mark_for(fence_value);
+        let mark = self.mark_for_slot(slot);
         // Split marks are shared: kept together behind a flight in the air.
         if mark.is_none() || still_behind {
             native_boundaries.clear();
@@ -990,8 +1210,27 @@ impl Host {
         // Armed before the GPU may write: a title write from here on saves
         // its page.
         let armed = arm_undeclared(&segments, &prep.heaps);
-        let queue = self.queue();
+        let is_async = use_async_queue
+            && crate::host::async_compute_enabled()
+            && self.async_queue().is_some()
+            && self.async_fence().is_some();
+        let queue = if is_async {
+            self.async_queue().expect("checked")
+        } else {
+            self.queue()
+        };
+        let fence = if is_async {
+            self.async_fence().expect("checked")
+        } else {
+            &self.fence
+        };
+        let queue_fence_value = if is_async {
+            self.async_submitted.fetch_add(1, Ordering::AcqRel) + 1
+        } else {
+            fence_value
+        };
         let launched = std::time::Instant::now();
+        crate::backend::HostMemory::make_title_memory_resident(self);
         // SAFETY: closed lists; fence and events are ours.
         let waited = unsafe {
             let mut first = 0;
@@ -1007,10 +1246,9 @@ impl Host {
             #[cfg(test)]
             super::tests::native_call(group.len() - first);
             queue.ExecuteCommandLists(&group[first..]);
-            match queue.Signal(&self.fence, fence_value).and_then(|()| {
-                self.fence.SetEventOnCompletion(fence_value, self.event)?;
-                self.fence
-                    .SetEventOnCompletion(fence_value, self.flight_event)
+            match queue.Signal(fence, queue_fence_value).and_then(|()| {
+                fence.SetEventOnCompletion(queue_fence_value, self.event)?;
+                fence.SetEventOnCompletion(queue_fence_value, self.flight_event)
             }) {
                 Ok(()) => true,
                 Err(e) => {
@@ -1027,7 +1265,7 @@ impl Host {
         FLIGHTS.fetch_add(1, Ordering::Relaxed);
 
         let quiet = prep.uploads.is_none() && segments.iter().all(|s| s.quiet_at_landing());
-        let writes = (!quiet && prep.uploads.is_none() && prep_ranges_enabled())
+        let writes = (!quiet && prep_ranges_enabled())
             .then(|| {
                 let mut w = Writes::default();
                 segments.iter().all(|s| s.ahead_writes(&mut w)).then_some(w)
@@ -1036,6 +1274,8 @@ impl Host {
         let split_count = native_boundaries.len();
         let flight = InFlight {
             fence_value,
+            queue_fence_value,
+            is_async,
             segments,
             armed,
             uploads: prep.uploads,
@@ -1049,10 +1289,11 @@ impl Host {
             quiet,
             signals: Vec::new(),
             writes,
+            slot,
         };
         {
             let mut state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
-            debug_assert!(state.flights.len() < 2 && (state.flights.is_empty() || still_behind));
+            debug_assert!(state.flights.len() < limit && (state.flights.is_empty() || still_behind));
             if let Some(free) = state.free_since.take() {
                 let (unasked, preparing) = idle_split(free, asked, launched);
                 add_step(Step::IdleUnasked, unasked);
@@ -1138,6 +1379,16 @@ impl Host {
         only_if_fence: Option<u64>,
         waited_at: Option<std::time::Instant>,
     ) -> bool {
+        self.finish_flight_locked_for(submitted, only_if_fence, waited_at, None)
+    }
+
+    fn finish_flight_locked_for(
+        &self,
+        submitted: &mut u64,
+        only_if_fence: Option<u64>,
+        waited_at: Option<std::time::Instant>,
+        reason: Option<Early>,
+    ) -> bool {
         let mut landed_any = false;
         loop {
             let flight = {
@@ -1157,7 +1408,7 @@ impl Host {
             let Some(flight) = flight else {
                 return landed_any;
             };
-            self.land(submitted, flight, waited_at.filter(|_| !landed_any));
+            self.land(submitted, flight, waited_at.filter(|_| !landed_any), reason);
             landed_any = true;
             if only_if_fence.is_some() {
                 return true;
@@ -1166,12 +1417,31 @@ impl Host {
     }
 
     /// Lands `flight`, taken from the front of `Host::flight`'s flights.
-    fn land(&self, submitted: &mut u64, flight: InFlight, waited_at: Option<std::time::Instant>) {
+    fn land(
+        &self,
+        submitted: &mut u64,
+        flight: InFlight,
+        waited_at: Option<std::time::Instant>,
+        _reason: Option<Early>,
+    ) {
         let gpu_done = if flight.waited {
+            let fence = if flight.is_async {
+                self.async_fence().unwrap_or(&self.fence)
+            } else {
+                &self.fence
+            };
             // SAFETY: plain fence completion query.
-            if unsafe { self.fence.GetCompletedValue() } < flight.fence_value {
-                self.wait_for(flight.fence_value);
-                std::time::Instant::now()
+            if unsafe { fence.GetCompletedValue() } < flight.queue_fence_value {
+                #[cfg(feature = "diagnostics")]
+                let started = _reason.map(|_| std::time::Instant::now());
+                self.wait_for_queue(flight.is_async, flight.queue_fence_value);
+                let done = std::time::Instant::now();
+                #[cfg(feature = "diagnostics")]
+                if let Some((reason, started)) = _reason.zip(started) {
+                    AHEAD_WAIT_US[reason as usize]
+                        .fetch_add(done.duration_since(started).as_micros() as u64, Ordering::Relaxed);
+                }
+                done
             } else {
                 waited_at.unwrap_or_else(std::time::Instant::now)
             }
@@ -1189,7 +1459,7 @@ impl Host {
             }
         }
 
-        let mark = self.mark_for(flight.fence_value);
+        let mark = self.mark_for_slot(flight.slot);
         let split_failed = if flight.split_count > 0 {
             let pool = self.split_marks.lock().unwrap_or_else(|e| e.into_inner());
             pool.as_deref().is_some_and(|marks| {
@@ -1211,10 +1481,10 @@ impl Host {
             // first, as the probe that follows submits behind it.
             let newest = {
                 let state = self.flight.lock().unwrap_or_else(|e| e.into_inner());
-                state.flights.back().map(|f| f.fence_value)
+                state.flights.back().map(|f| (f.is_async, f.queue_fence_value))
             };
-            if let Some(v) = newest {
-                self.wait_for(v);
+            if let Some((is_async, v)) = newest {
+                self.wait_for_queue(is_async, v);
             }
             self.lost(submitted, mark);
         }
@@ -1299,7 +1569,7 @@ fn spawn_flight_worker() {
                 return;
             };
             loop {
-                let (fence_value, waited) = {
+                let (fence_value, queue_fence_value, is_async, waited) = {
                     let mut state = host.flight.lock().unwrap_or_else(|e| e.into_inner());
                     while state.flights.is_empty() {
                         state = host
@@ -1308,12 +1578,12 @@ fn spawn_flight_worker() {
                             .unwrap_or_else(|e| e.into_inner());
                     }
                     let f = state.flights.front().expect("a flight in the air");
-                    (f.fence_value, f.waited)
+                    (f.fence_value, f.queue_fence_value, f.is_async, f.waited)
                 };
                 // Wait on the GPU fence WITHOUT holding `HELD` or
                 // `Host::submitted`.
                 if waited {
-                    host.wait_for_on_event(host.flight_event, fence_value, 250);
+                    host.wait_for_queue_on_event(is_async, host.flight_event, queue_fence_value, 250);
                 }
                 let gpu_done = std::time::Instant::now();
                 #[cfg(test)]
@@ -1354,7 +1624,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::backend::{HostGpu, HostMemory};
+    use crate::backend::{HostCommands, HostGpu, HostMemory};
     use crate::host::host;
     use crate::object::{S_OK, This, slot};
     use crate::queue::Written;
@@ -1456,11 +1726,7 @@ mod tests {
         }
 
         let seg = Arc::new(host.new_list().expect("host list"));
-        // SAFETY: open host list, valid D3D12 buffers.
-        unsafe {
-            seg.list
-                .CopyBufferRegion(&shadow.buffer, shadow.offset(title_addr), &src_buf, 0, 4);
-        }
+        seg.copy_buffer(&shadow.buffer, shadow.offset(title_addr), &src_buf, 0, 4);
         seg.keep(&src_buf);
         shadow.gpu_writes(&seg, title_addr, 4, false);
 
@@ -1587,18 +1853,15 @@ mod tests {
 
             let seg1 = Arc::new(host.new_list().expect("seg1"));
             shadow.refresh(&seg1, title_addr, 64);
-            // SAFETY: open list, valid buffers.
-            unsafe {
-                seg1.list.CopyBufferRegion(
-                    &out1_buf,
-                    0,
-                    &shadow.buffer,
-                    shadow.offset(title_addr),
-                    4,
-                );
-            }
+            seg1.copy_buffer(
+                &out1_buf,
+                0,
+                &shadow.buffer,
+                shadow.offset(title_addr),
+                4,
+            );
             seg1.keep(&out1_buf);
-            seg1.close();
+            HostCommands::close(&*seg1);
 
             // Launch Flight 1 asynchronously!
             host.execute_flight1(vec![seg1], vec![]);
@@ -1612,18 +1875,15 @@ mod tests {
 
             let seg2 = Arc::new(host.new_list().expect("seg2"));
             shadow.refresh(&seg2, title_addr, 64);
-            // SAFETY: open list, valid buffers.
-            unsafe {
-                seg2.list.CopyBufferRegion(
-                    &out2_buf,
-                    0,
-                    &shadow.buffer,
-                    shadow.offset(title_addr),
-                    4,
-                );
-            }
+            seg2.copy_buffer(
+                &out2_buf,
+                0,
+                &shadow.buffer,
+                shadow.offset(title_addr),
+                4,
+            );
             seg2.keep(&out2_buf);
-            seg2.close();
+            HostCommands::close(&*seg2);
 
             // Flight 2 MUST wait for Flight 1 before refreshing `shadow`.
             host.execute_flight1(vec![seg2], vec![]);
@@ -1836,6 +2096,76 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert!(flights >= 1, "the flight was not counted");
     }
 
+    /// With `VICTORY_PRESENT_QUEUED=1` PresentX queues the present behind
+    /// the work its queue holds: the submit worker runs it once that work ran,
+    /// its bottom-of-pipe write included, and not on the title's thread. While
+    /// that work waits for a value nobody has written yet (the title may write
+    /// it after PresentX returns), the title's next present does not wait for
+    /// the one held: it goes on once the worker is idle.
+    #[test]
+    fn a_queued_present_runs_behind_its_queues_work_and_never_holds_the_title_behind_a_wait() {
+        let Some(_) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::new(true, true);
+        const GREATER_EQUAL: u32 = 7;
+        // Leaked: a failing run may leave the work and the present queued.
+        let flag: &'static std::sync::atomic::AtomicU64 =
+            Box::leak(Box::new(std::sync::atomic::AtomicU64::new(0)));
+        let word: &'static mut u64 = Box::leak(Box::new(0));
+        let word_at = std::ptr::from_mut(word) as usize;
+
+        let (q, _f) = make_queue_and_fence();
+        let (_alloc, list) = make_title_list();
+        crate::list::wait64(list, std::ptr::from_ref(flag) as u64, GREATER_EQUAL, 1, 0);
+        crate::list::host_list(list)
+            .expect("host list")
+            .defer_write(word_at as *mut u8, Written::Value(0x5eed), 8);
+        close_title_list(list);
+        queue_execute(q, &[list]);
+
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let s = seen.clone();
+        crate::queue::queue_present_for_test(q, move || {
+            // SAFETY: a leaked word, written by the work before the present.
+            let w = unsafe { (word_at as *const u64).read_volatile() };
+            *s.lock().unwrap() = Some((w, std::thread::current().id()));
+        });
+        // The title's next present waits for this one on another thread, so
+        // that a wait that never ends fails the test rather than hangs it.
+        let wait_for_presents = || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(crate::queue::wait_for_presents_for_test()));
+            rx.recv_timeout(Duration::from_secs(20))
+                .expect("the title's thread was held behind a present that could not run")
+        };
+
+        assert!(
+            !wait_for_presents(),
+            "the present ran before the work it was queued behind"
+        );
+        assert!(
+            seen.lock().unwrap().is_none(),
+            "the present ran before the work it was queued behind"
+        );
+
+        flag.store(1, Ordering::Release);
+        let start = Instant::now();
+        while !wait_for_presents() {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "the present did not run once its queue's work could"
+            );
+        }
+        let (w, thread) = seen.lock().unwrap().expect("the present ran");
+        assert_eq!(w, 0x5eed, "the present ran before its queue's work landed");
+        assert_ne!(
+            thread,
+            std::thread::current().id(),
+            "the present ran on the title's thread"
+        );
+    }
+
     /// Under `VICTORY_ASYNC_SUBMIT=1` a queue that waits for another
     /// queue's fence completes only after that queue's work: whenever the
     /// title reads the waiting queue's fence as reached, the other fence and
@@ -1915,8 +2245,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         // SAFETY: mapped 64-byte upload buffer.
         unsafe { src_ptr.cast::<u32>().write_volatile(value) };
         let seg = Arc::new(host.new_list().expect("host list"));
-        // SAFETY: open host list, valid buffers.
-        unsafe { seg.list.CopyBufferRegion(out, 0, &src, 0, 4) };
+        seg.copy_buffer(out, 0, &src, 0, 4);
         seg.keep(&src);
         seg.keep(out);
         seg.close();
@@ -1974,8 +2303,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         unsafe { title_ptr.cast::<u32>().write_volatile(0x2222_0002) };
         let seg2 = Arc::new(host.new_list().expect("seg2"));
         shadow.refresh(&seg2, title_addr, 64);
-        // SAFETY: open list, valid buffers.
-        unsafe { seg2.list.CopyBufferRegion(&out2, 0, &shadow.buffer, shadow.offset(title_addr), 4) };
+        seg2.copy_buffer(&out2, 0, &shadow.buffer, shadow.offset(title_addr), 4);
         seg2.keep(&out2);
         seg2.defer_write((&raw mut bop).cast(), Written::Value(7), 8);
         seg2.close();
@@ -2042,8 +2370,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 
         TEST_PAUSE_LANDING.store(true, Ordering::Release);
         let seg1 = Arc::new(host.new_list().expect("seg1"));
-        // SAFETY: open host list, valid D3D12 buffers.
-        unsafe { seg1.list.CopyBufferRegion(&shadow.buffer, shadow.offset(title_addr), &src, 0, 4) };
+        seg1.copy_buffer(&shadow.buffer, shadow.offset(title_addr), &src, 0, 4);
         seg1.keep(&src);
         shadow.gpu_writes(&seg1, title_addr, 4, false);
         seg1.close();
@@ -2052,8 +2379,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 
         let seg2 = Arc::new(host.new_list().expect("seg2"));
         shadow.refresh(&seg2, title_addr, 64);
-        // SAFETY: open list, valid buffers.
-        unsafe { seg2.list.CopyBufferRegion(&out2, 0, &shadow.buffer, shadow.offset(title_addr), 4) };
+        seg2.copy_buffer(&out2, 0, &shadow.buffer, shadow.offset(title_addr), 4);
         seg2.keep(&out2);
         seg2.close();
         host.execute_flight1(vec![seg2], vec![]);
@@ -2074,6 +2400,44 @@ void main(uint3 id : SV_DispatchThreadID) {
         // found again at the same address with this attempt's bytes.
         let _ = layout;
         taken
+    }
+
+    /// With `VICTORY_SYNC_EARLY=1` the heaps are synced while the flight
+    /// before is still in the air, then it lands and the next one runs, in
+    /// order.
+    #[test]
+    fn sync_early_syncs_heaps_while_the_last_flight_runs() {
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::new(true, false);
+        TEST_SYNC_EARLY.with(|c| c.set(Some(true)));
+        until_taken(|| {
+            let (_q, f1) = make_queue_and_fence();
+            let (_q2, f2) = make_queue_and_fence();
+            let (out1, out1_ptr) = host.mapped_buffer(64, true).expect("out1");
+            let (out2, out2_ptr) = host.mapped_buffer(64, true).expect("out2");
+            TEST_PAUSE_LANDING.store(true, Ordering::Release);
+            host.execute_flight1(vec![quiet_copy(host, 0x5151_0001, &out1)], vec![]);
+            assert!(host.attach_signal(f1, 1, false));
+            let in_air = flights_in_air(host) == 1;
+            let before = SYNCED_EARLY[0].load(Ordering::Relaxed);
+            // The next one lands it itself (the pause holds only the
+            // landing thread), after syncing the heaps.
+            host.execute_flight1(vec![quiet_copy(host, 0x5151_0002, &out2)], vec![]);
+            assert!(host.attach_signal(f2, 1, false));
+            let synced = SYNCED_EARLY[0].load(Ordering::Relaxed) > before;
+            TEST_PAUSE_LANDING.store(false, Ordering::Release);
+            host.finish_flight_now();
+            assert_eq!((crate::fence::value(f1), crate::fence::value(f2)), (1, 1));
+            // SAFETY: both flights have landed.
+            unsafe {
+                assert_eq!(out1_ptr.cast::<u32>().read_volatile(), 0x5151_0001);
+                assert_eq!(out2_ptr.cast::<u32>().read_volatile(), 0x5151_0002);
+            }
+            in_air && synced
+        });
+        TEST_SYNC_EARLY.with(|c| c.set(None));
     }
 
     #[test]
@@ -2115,8 +2479,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         // SAFETY: mapped 64-byte upload buffer.
         unsafe { src_ptr.cast::<u32>().write_volatile(value) };
         let seg = Arc::new(host.new_list().expect("host list"));
-        // SAFETY: open host list, valid D3D12 buffers.
-        unsafe { seg.list.CopyBufferRegion(&shadow.buffer, shadow.offset(at), &src, 0, 4) };
+        seg.copy_buffer(&shadow.buffer, shadow.offset(at), &src, 0, 4);
         seg.keep(&src);
         shadow.gpu_writes(&seg, at, 4, false);
         seg.close();
@@ -2133,11 +2496,199 @@ void main(uint3 id : SV_DispatchThreadID) {
     ) -> Arc<HostList> {
         let seg = Arc::new(host.new_list().expect("host list"));
         shadow.refresh(&seg, at, 64);
-        // SAFETY: open list, valid buffers.
-        unsafe { seg.list.CopyBufferRegion(out, 0, &shadow.buffer, shadow.offset(at), 4) };
+        seg.copy_buffer(out, 0, &shadow.buffer, shadow.offset(at), 4);
         seg.keep(out);
         seg.close();
         seg
+    }
+
+    #[test]
+    fn sampled_texture_sees_previous_submission_in_sync_mode() {
+        texture_upload_dependency(false, TextureMemory::Same);
+    }
+
+    #[test]
+    fn sampled_texture_sees_previous_submission_with_prep_ranges() {
+        texture_upload_dependency(true, TextureMemory::Same);
+    }
+
+    #[test]
+    fn sampled_texture_sees_previous_submission_through_an_alias_with_prep_ranges() {
+        texture_upload_dependency(true, TextureMemory::Alias);
+    }
+
+    #[test]
+    fn sampled_disjoint_texture_upload_keeps_prep_ranges_overlap() {
+        texture_upload_dependency(true, TextureMemory::Disjoint);
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum TextureMemory {
+        Same,
+        Alias,
+        Disjoint,
+    }
+
+    fn texture_upload_dependency(prep_ranges: bool, memory: TextureMemory) {
+        let Some(host) = host() else {
+            assert!(
+                std::env::var_os("VICTORY_REQUIRE_GPU_TESTS").is_none(),
+                "D3D12 device required for texture dependency readback"
+            );
+            eprintln!("skipped: no D3D12 device for texture dependency readback");
+            return;
+        };
+        let _mode = if prep_ranges {
+            ModeGuard::with_prep_ranges()
+        } else {
+            ModeGuard::new(false, false)
+        };
+        until_taken(|| texture_upload_dependency_once(host, prep_ranges, memory));
+    }
+
+    fn texture_upload_dependency_once(host: &Host, prep_ranges: bool, memory: TextureMemory) -> bool {
+        use crate::compute::{Param, srv};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, ID3D12DescriptorHeap,
+        };
+        use windows::core::s;
+
+        let (write_address, texture_address, shadow) = match memory {
+            TextureMemory::Alias => {
+                let (a, b) = crate::watch::tests::twin_views(1);
+                (
+                    a,
+                    b,
+                    crate::shadow::find(a as u64, crate::watch::PAGE as u64).unwrap(),
+                )
+            }
+            TextureMemory::Same => {
+                let (page, address, shadow) = title_page();
+                (page as usize, address as usize, shadow)
+            }
+            TextureMemory::Disjoint => {
+                let (page, _, shadow) = title_page();
+                let (texture_page, _, _) = title_page();
+                (page as usize, texture_page as usize, shadow)
+            }
+        };
+        const OLD: u32 = 0x1234_5678;
+        const NEW: u32 = 0xb89a_5522;
+        // SAFETY: the first dword of a new allocation in this test.
+        unsafe { (texture_address as *mut u32).write(OLD) };
+
+        let words = [3u32, 0, 0, 0, 4, 0, 4, 1 | 1 << 16, 42, 1, 0, 0x100, 0, 0];
+        let iid = crate::object::guid(
+            0x696442be,
+            0xa72e,
+            0x4059,
+            [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
+        );
+        let null = std::ptr::null();
+        let mut texture = null;
+        assert_eq!(
+            crate::resource::create_at_address(
+                null,
+                texture_address as u64,
+                words.as_ptr().cast(),
+                0,
+                null.cast(),
+                &iid,
+                &mut texture,
+            ),
+            S_OK
+        );
+        let native_texture =
+            crate::resource::host_resource(texture).expect("title texture host resource");
+        let (out, mapped) = host.shared_buffer(4).expect("texture shader output");
+        let (root, pso) = crate::compute::pipeline(
+            r#"
+Texture2D<uint> source : register(t0);
+RWByteAddressBuffer output : register(u0);
+[numthreads(1, 1, 1)]
+void main() {
+    output.Store(0, source.Load(int3(0, 0, 0)));
+}
+"#,
+            s!("sample_title_texture"),
+            0,
+            &[Param::Table(&[srv(0, 1)]), Param::Uav { register: 0 }],
+        )
+        .unwrap();
+        // SAFETY: a shader-visible heap with one SRV for the live texture.
+        let heap: ID3D12DescriptorHeap = unsafe {
+            let heap: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .unwrap();
+            host.device.CreateShaderResourceView(
+                &native_texture,
+                None,
+                heap.GetCPUDescriptorHandleForHeapStart(),
+            );
+            heap
+        };
+
+        let (alloc_n, writer) = make_title_list();
+        let (alloc_next, reader) = make_title_list();
+        let q = crate::queue::create_direct_for_test();
+        let writer_host = crate::list::host_list(writer).unwrap();
+        let reader_host = crate::list::host_list(reader).unwrap();
+        let (upload, upload_ptr) = host.upload_buffer(4).expect("write source");
+        // SAFETY: a live upload allocation, and both title lists are open.
+        unsafe {
+            upload_ptr.cast::<u32>().write(NEW);
+            writer_host.copy_buffer(
+                &shadow.buffer,
+                shadow.offset(write_address as u64),
+                &upload,
+                0,
+                4,
+            );
+            reader_host.list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            reader_host.list.SetComputeRootSignature(&root);
+            reader_host
+                .list
+                .SetComputeRootDescriptorTable(0, heap.GetGPUDescriptorHandleForHeapStart());
+            reader_host
+                .list
+                .SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+            reader_host.list.SetPipelineState(&pso);
+            reader_host.list.Dispatch(1, 1, 1);
+        }
+        shadow.gpu_writes(writer_host, write_address as u64, 4, false);
+        crate::texture::upload(reader_host, texture, &native_texture);
+
+        // Leave flight N unlanded until N+1 is prepared or waits for it.
+        // The host itself can still land N synchronously when it needs to.
+        TEST_PAUSE_LANDING.store(prep_ranges, Ordering::Release);
+        close_title_list(writer);
+        close_title_list(reader);
+        queue_execute(q, &[writer]);
+        let by_ranges = BEHIND_BY_RANGES.load(Ordering::Relaxed);
+        let before = ahead_counts();
+        queue_execute(q, &[reader]);
+        let behind = BEHIND_BY_RANGES.load(Ordering::Relaxed) > by_ranges;
+        let launched_behind = ahead_counts()[1] > before[1];
+        TEST_PAUSE_LANDING.store(false, Ordering::Release);
+        crate::queue::drain_submit(crate::queue::Why::Present);
+        // SAFETY: both lists have completed, including the GPU write's copy-back.
+        let sampled = unsafe { mapped.cast::<u32>().read() };
+        // SAFETY: this dword belongs to the writer's allocation.
+        let title_word = unsafe { (write_address as *const u32).read() };
+        for object in [writer, reader, alloc_n, alloc_next, q, texture] {
+            crate::object::release_ref(object);
+        }
+        assert_eq!(title_word, NEW, "submission N copied its write back");
+        let expected = if memory == TextureMemory::Disjoint { OLD } else { NEW };
+        assert_eq!(sampled, expected, "submission N+1 sampled the wrong texel");
+        !prep_ranges || (behind && (memory != TextureMemory::Disjoint || launched_behind))
     }
 
     /// With `VICTORY_PREP_AHEAD=ranges`, a submission behind a flight whose
@@ -2329,8 +2880,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         // after the title wrote it.
         let round = |refreshed: u64, shadow: &Arc<crate::shadow::Shadow>| {
             let seg1 = Arc::new(host.new_list().expect("seg1"));
-            // SAFETY: open host list, valid buffers.
-            unsafe { seg1.list.CopyBufferRegion(&sa.buffer, sa.offset(a), &src, 0, 4) };
+            seg1.copy_buffer(&sa.buffer, sa.offset(a), &src, 0, 4);
             seg1.keep(&src);
             sa.gpu_writes(&seg1, a, 4, false);
             seg1.close();
@@ -2373,8 +2923,13 @@ void main(uint3 id : SV_DispatchThreadID) {
     static MAPPING_FENCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static MAPPED: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
 
-    fn recording_mapper(to: u64, _from: u64, _len: u64) -> bool {
+    mod mapping_tests;
+
+    fn recording_mapper(to: u64, from: u64, len: u64) -> bool {
         let fence = MAPPING_FENCE.load(Ordering::Acquire) as This;
+        if let Some(mapped) = mapping_tests::remap(to, from, len, fence) {
+            return mapped;
+        }
         MAPPED.lock().unwrap().push((to, crate::fence::value(fence)));
         true
     }
@@ -2407,7 +2962,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         queue_execute(q, &[la]);
         queue_signal(q, f, 1);
         let destination = 0x7_1234_0000;
-        assert_eq!(crate::queue::map_pages_for_test(q, destination, UNMAPPED, 0, 1), S_OK);
+        assert_eq!(crate::queue::map_pages_for_test(q, destination, UNMAPPED, 0, 1, 0), S_OK);
         assert!(MAPPED.lock().unwrap().is_empty(), "mapped ahead of the work its queue holds");
         close_title_list(lb);
         queue_execute(q, &[lb]);
@@ -2453,5 +3008,416 @@ void main(uint3 id : SV_DispatchThreadID) {
         for (i, &w) in words.iter().enumerate() {
             assert_eq!(w, (i as u64 + 1) * 100, "submission {i} BoP mismatch");
         }
+    }
+
+    #[test]
+    fn async_compute_queue_executes_concurrently_while_direct_queue_is_gated() {
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::with_prep_ranges();
+        crate::host::with_async_compute(true, || {
+            let (out_a, out_a_ptr) = host.mapped_buffer(64, true).expect("out_a");
+            let (out_b, out_b_ptr) = host.mapped_buffer(64, true).expect("out_b");
+
+            let mut gate = Gate::hold(host);
+            host.execute_flight1_on(vec![quiet_copy(host, 0x1111_0001, &out_a)], vec![], false);
+
+            let async_before = host.async_submitted.load(Ordering::Acquire);
+            host.execute_flight1_on(vec![quiet_copy(host, 0x7777_0007, &out_b)], vec![], true);
+            let async_target = async_before + 1;
+            let async_fence = host.async_fence().expect("async fence");
+
+            let deadline = Instant::now() + Duration::from_secs(1);
+            // SAFETY: plain fence completion query while Direct queue is gated.
+            while unsafe { async_fence.GetCompletedValue() } < async_target
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // SAFETY: plain fence completion query + readback after completion.
+            let async_done_while_direct_gated =
+                unsafe { async_fence.GetCompletedValue() } >= async_target;
+            assert!(
+                async_done_while_direct_gated,
+                "async compute queue must finish independently while direct queue is gated"
+            );
+            // SAFETY: async_target fence completed, so out_b is written.
+            assert_eq!(unsafe { out_b_ptr.cast::<u32>().read_volatile() }, 0x7777_0007);
+
+            gate.open();
+            host.finish_flight_now();
+            // SAFETY: both flights landed.
+            assert_eq!(unsafe { out_a_ptr.cast::<u32>().read_volatile() }, 0x1111_0001);
+        });
+    }
+
+    #[test]
+    fn prep_ranges_overlaps_behind_flight_with_coalesced_barriers() {
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::with_prep_ranges();
+        until_taken(|| {
+            crate::resource::evict_unused();
+            let (a_ptr, a, a_copy) = title_page();
+            let (b_ptr, b, b_copy) = title_page();
+            let (out, out_ptr) = host.mapped_buffer(64, true).expect("out");
+            let before = ahead_counts();
+            let barriers_idx = 2 + Early::Barriers as usize;
+
+            TEST_PAUSE_LANDING.store(true, Ordering::Release);
+            host.execute_flight1(vec![writes_back(host, &a_copy, a, 0xCAFE_BABE)], vec![false]);
+            // SAFETY: valid title memory.
+            unsafe { b_ptr.cast::<u32>().write_volatile(0x4444_0004) };
+            let seg2a = Arc::new(host.new_list().expect("list 2a"));
+            seg2a.close();
+            let seg2b = reads(host, &b_copy, b, &out);
+            host.execute_flight1(vec![seg2a, seg2b], vec![false, true]);
+            let after = ahead_counts();
+            let taken = after[0] - before[0] == 1
+                && after[1] - before[1] == 1
+                && after[barriers_idx] == before[barriers_idx]
+                && flights_in_air(host) == 2;
+
+            TEST_PAUSE_LANDING.store(false, Ordering::Release);
+            host.finish_flight_now();
+            // SAFETY: both flights have landed.
+            unsafe {
+                assert_eq!(a_ptr.cast::<u32>().read_volatile(), 0xCAFE_BABE);
+                assert_eq!(out_ptr.cast::<u32>().read_volatile(), 0x4444_0004);
+            }
+            taken
+        });
+    }
+
+    #[test]
+    fn prep_ranges_flushes_safe_shadows_before_landing_on_conflict() {
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::with_prep_ranges();
+        until_taken(|| {
+            crate::resource::evict_unused();
+            let (a_ptr, a, a_copy) = title_page();
+            let (b_ptr, b, b_copy) = title_page();
+            let (out_a, out_a_ptr) = host.mapped_buffer(64, true).expect("out_a");
+            let (out_b, out_b_ptr) = host.mapped_buffer(64, true).expect("out_b");
+            let before = ahead_counts();
+            let overlap = 2 + Early::Overlap as usize;
+
+            TEST_PAUSE_LANDING.store(true, Ordering::Release);
+            host.execute_flight1(vec![writes_back(host, &a_copy, a, 0xCAFE_BABE)], vec![]);
+            // SAFETY: valid title memory.
+            unsafe { b_ptr.cast::<u32>().write_volatile(0x5555_0005) };
+            let seg = Arc::new(host.new_list().expect("list"));
+            b_copy.refresh(&seg, b, 4);
+            a_copy.refresh(&seg, a, 4);
+            let copy = |dst: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+                        shadow: &crate::shadow::Shadow,
+                        addr: u64| {
+                // SAFETY: valid mapped host buffers.
+                unsafe {
+                    seg.list.CopyBufferRegion(
+                        dst,
+                        0,
+                        &shadow.buffer,
+                        shadow.offset(addr),
+                        4,
+                    );
+                }
+            };
+            copy(&out_b, &b_copy, b);
+            copy(&out_a, &a_copy, a);
+            seg.close();
+            host.execute_flight1(vec![seg], vec![]);
+
+            let after = ahead_counts();
+            let taken = after[0] - before[0] == 1 && after[overlap] - before[overlap] == 1;
+            TEST_PAUSE_LANDING.store(false, Ordering::Release);
+            host.finish_flight_now();
+            // SAFETY: both flights have landed.
+            unsafe {
+                assert_eq!(a_ptr.cast::<u32>().read_volatile(), 0xCAFE_BABE);
+                assert_eq!(out_a_ptr.cast::<u32>().read_volatile(), 0xCAFE_BABE);
+                assert_eq!(out_b_ptr.cast::<u32>().read_volatile(), 0x5555_0005);
+            }
+            taken
+        });
+    }
+
+    #[test]
+    fn prep_ranges_overlaps_behind_flight_with_texture_uploads() {
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::with_prep_ranges();
+        until_taken(|| {
+            crate::resource::evict_unused();
+            let (a_ptr, a, a_copy) = title_page();
+            let (b_ptr, b, b_copy) = title_page();
+            let (out, out_ptr) = host.mapped_buffer(64, true).expect("out");
+            let before = ahead_counts();
+
+            let make_tex = || {
+                let mut desc = [0u32; 14];
+                desc[0] = 3; // 2D
+                desc[4] = 4;
+                desc[6] = 4;
+                desc[7] = 1 | (1 << 16);
+                desc[8] = 28; // R8G8B8A8_UNORM
+                desc[9] = 1;
+                desc[11] = 1; // linear
+                let props = [1u32, 0, 0, 0, 0];
+                let mut res = std::ptr::null();
+                let iid = crate::object::guid(
+                    0x696442be,
+                    0xa72e,
+                    0x4059,
+                    [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
+                );
+                assert_eq!(
+                    crate::resource::create_committed(
+                        std::ptr::null(),
+                        props.as_ptr().cast(),
+                        0,
+                        desc.as_ptr().cast(),
+                        0,
+                        std::ptr::null(),
+                        &iid,
+                        &mut res,
+                    ),
+                    crate::object::S_OK
+                );
+                let copy = crate::resource::host_copy(res).expect("host texture");
+                (res, copy)
+            };
+
+            let (ra, ca) = make_tex();
+            let (rb, cb) = make_tex();
+
+            TEST_PAUSE_LANDING.store(true, Ordering::Release);
+            let seg1 = writes_back(host, &a_copy, a, 0xCAFE_BABE);
+            crate::texture::upload(&seg1, ra, &ca.texture);
+            host.execute_flight1(vec![seg1], vec![]);
+
+            // SAFETY: valid title memory.
+            unsafe { b_ptr.cast::<u32>().write_volatile(0x6666_0006) };
+            let seg2 = reads(host, &b_copy, b, &out);
+            crate::texture::upload(&seg2, rb, &cb.texture);
+            host.execute_flight1(vec![seg2], vec![]);
+
+            let after = ahead_counts();
+            let taken = after[0] - before[0] == 1
+                && after[1] - before[1] == 1
+                && flights_in_air(host) == 2;
+
+            TEST_PAUSE_LANDING.store(false, Ordering::Release);
+            host.finish_flight_now();
+            // SAFETY: both flights have landed.
+            unsafe {
+                assert_eq!(a_ptr.cast::<u32>().read_volatile(), 0xCAFE_BABE);
+                assert_eq!(out_ptr.cast::<u32>().read_volatile(), 0x6666_0006);
+            }
+            crate::object::release(ra);
+            crate::object::release(rb);
+            taken
+        });
+    }
+
+    fn distinct_title_page(id: usize) -> (*mut u8, u64, Arc<crate::shadow::Shadow>) {
+        let page = crate::watch::PAGE;
+        let layout = std::alloc::Layout::from_size_align(page, page).unwrap();
+        // SAFETY: valid layout.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        crate::shadow::register(id, ptr as u64, page as u64);
+        let shadow = crate::shadow::find(ptr as u64, page as u64).expect("shadow");
+        (ptr, ptr as u64, shadow)
+    }
+
+    #[test]
+    fn deep_multi_flight_keeps_n_disjoint_submissions_in_air_and_lands_in_order() {
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::with_prep_ranges();
+        with_max_flights(8, || {
+            until_taken(|| {
+                crate::resource::evict_unused();
+                let pages: Vec<_> = (0..9).map(|i| distinct_title_page(0x9100 + i)).collect();
+                TEST_PAUSE_LANDING.store(true, Ordering::Release);
+                for (i, &(_, addr, ref copy)) in pages.iter().take(8).enumerate() {
+                    let nop = Arc::new(host.new_list().expect("nop"));
+                    nop.close();
+                    let wb = writes_back(host, copy, addr, 0xA000_0000 + i as u32);
+                    host.execute_flight1(vec![nop, wb], vec![false, true]);
+                }
+                let at_eight = flights_in_air(host) == 8;
+
+                let nop = Arc::new(host.new_list().expect("nop 9"));
+                nop.close();
+                let wb9 = writes_back(host, &pages[8].2, pages[8].1, 0xA000_0008);
+                host.execute_flight1(vec![nop, wb9], vec![false, true]);
+                let sliding_eight = flights_in_air(host) == 8;
+
+                TEST_PAUSE_LANDING.store(false, Ordering::Release);
+                host.finish_flight_now();
+                for (i, &(ptr, addr, _)) in pages.iter().enumerate() {
+                    let got = unsafe {
+                        // SAFETY: all 9 flights have landed.
+                        ptr.cast::<u32>().read_volatile()
+                    };
+                    assert_eq!(got, 0xA000_0000 + i as u32, "page {i} mismatch");
+                    crate::shadow::unregister(0x9100 + i, addr);
+                }
+                at_eight && sliding_eight
+            });
+        });
+    }
+
+    #[test]
+    fn deep_multi_flight_unions_writes_across_all_in_flight_submissions() {
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::with_prep_ranges();
+        with_max_flights(8, || {
+            until_taken(|| {
+                crate::resource::evict_unused();
+                let (_pa, a, a_copy) = distinct_title_page(0x9200);
+                let (_pb, b, b_copy) = distinct_title_page(0x9201);
+                let (_pc, c, c_copy) = distinct_title_page(0x9202);
+                let (out, out_ptr) = host.mapped_buffer(64, true).expect("out");
+                let before = ahead_counts();
+                let overlap = 2 + Early::Overlap as usize;
+
+                TEST_PAUSE_LANDING.store(true, Ordering::Release);
+                host.execute_flight1(vec![writes_back(host, &a_copy, a, 0x1111_1111)], vec![]);
+                host.execute_flight1(vec![writes_back(host, &b_copy, b, 0x2222_2222)], vec![]);
+                host.execute_flight1(vec![writes_back(host, &c_copy, c, 0x3333_3333)], vec![]);
+                let three_in_air = flights_in_air(host) == 3;
+
+                // Flight 4 reads middle Flight 2's page B: unioned AHEAD_OF
+                // must catch it and land Flight 2 before refreshing B.
+                host.execute_flight1(vec![reads(host, &b_copy, b, &out)], vec![]);
+                let after = ahead_counts();
+                let caught_overlap = after[overlap] - before[overlap] >= 1;
+
+                TEST_PAUSE_LANDING.store(false, Ordering::Release);
+                host.finish_flight_now();
+                let got = unsafe {
+                    // SAFETY: all flights have landed.
+                    out_ptr.cast::<u32>().read_volatile()
+                };
+                assert_eq!(got, 0x2222_2222);
+                crate::shadow::unregister(0x9200, a);
+                crate::shadow::unregister(0x9201, b);
+                crate::shadow::unregister(0x9202, c);
+                three_in_air && caught_overlap
+            });
+        });
+    }
+
+    #[test]
+    fn deep_multi_flight_reuses_slots_across_24_submissions_with_uploads_and_barriers() {
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::with_prep_ranges();
+        let make_tex = || {
+            let mut desc = [0u32; 14];
+            desc[0] = 3; // 2D
+            desc[4] = 4;
+            desc[6] = 4;
+            desc[7] = 1 | (1 << 16);
+            desc[8] = 28; // R8G8B8A8_UNORM
+            desc[9] = 1;
+            desc[11] = 1; // linear
+            let props = [1u32, 0, 0, 0, 0];
+            let mut res = std::ptr::null();
+            let iid = crate::object::guid(
+                0x696442be,
+                0xa72e,
+                0x4059,
+                [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
+            );
+            assert_eq!(
+                crate::resource::create_committed(
+                    std::ptr::null(),
+                    props.as_ptr().cast(),
+                    0,
+                    desc.as_ptr().cast(),
+                    0,
+                    std::ptr::null(),
+                    &iid,
+                    &mut res,
+                ),
+                crate::object::S_OK
+            );
+            let copy = crate::resource::host_copy(res).expect("host texture");
+            (res, copy)
+        };
+
+        with_max_flights(8, || {
+            crate::resource::evict_unused();
+            let pages: Vec<_> = (0..24).map(|_| title_page()).collect();
+            let texes: Vec<_> = (0..24).map(|_| make_tex()).collect();
+            for i in 0..24 {
+                let nop = Arc::new(host.new_list().expect("nop"));
+                nop.close();
+                let wb = writes_back(host, &pages[i].2, pages[i].1, 0x5500_0000 + i as u32);
+                crate::texture::upload(&wb, texes[i].0, &texes[i].1.texture);
+                host.execute_flight1(vec![nop, wb], vec![false, true]);
+            }
+            host.finish_flight_now();
+            for (i, &(ptr, ..)) in pages.iter().enumerate() {
+                let got = unsafe {
+                    // SAFETY: all 24 flights have landed.
+                    ptr.cast::<u32>().read_volatile()
+                };
+                assert_eq!(
+                    got,
+                    0x5500_0000 + i as u32,
+                    "24-flight wraparound page {i} mismatch"
+                );
+            }
+            for (res, _) in texes {
+                crate::object::release(res);
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "times deep multi-flight overlap on host GPU"]
+    fn bench_deep_multi_flight_2_vs_16() {
+        let Some(host) = host() else {
+            return;
+        };
+        let _mode = ModeGuard::with_prep_ranges();
+        let pages: Vec<_> = (0..32).map(|i| distinct_title_page(0x9300 + i)).collect();
+        let run = |limit: usize| {
+            with_max_flights(limit, || {
+                host.finish_flight_now();
+                let started = Instant::now();
+                for (i, &(_, addr, ref copy)) in pages.iter().enumerate() {
+                    let wb = writes_back(host, copy, addr, 0xBB00_0000 + i as u32);
+                    std::thread::sleep(Duration::from_millis(1));
+                    host.execute_flight1(vec![wb], vec![]);
+                }
+                host.finish_flight_now();
+                started.elapsed()
+            })
+        };
+        let d2 = run(2);
+        let d16 = run(16);
+        for (i, &(_, addr, _)) in pages.iter().enumerate() {
+            crate::shadow::unregister(0x9300 + i, addr);
+        }
+        let speedup = d2.as_secs_f64() / d16.as_secs_f64();
+        eprintln!(
+            "bench_deep_multi_flight_2_vs_16 (32 submissions): max=2 {:.2} ms, max=16 {:.2} ms, speedup {speedup:.2}x",
+            d2.as_secs_f64() * 1e3,
+            d16.as_secs_f64() * 1e3,
+        );
     }
 }

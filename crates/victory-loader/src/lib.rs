@@ -23,7 +23,11 @@
 
 #[cfg(windows)]
 mod crash;
+pub mod graphics_experiments;
 pub mod masked;
+pub mod probe_guard;
+pub mod map_budget;
+pub mod time_step;
 pub mod wide;
 #[cfg(windows)]
 mod patch;
@@ -57,6 +61,8 @@ pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use stacks::dump_stacks_on_schedule;
 #[cfg(windows)]
 pub use threads::{disable_thread_calls, in_title_image};
+#[cfg(windows)]
+pub use threads::exit_notices;
 #[cfg(windows)]
 pub use thunks::{UnimplementedPolicy, unimplemented_call_count};
 #[cfg(windows)]

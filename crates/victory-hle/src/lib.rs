@@ -11,14 +11,36 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+/// Asserts a struct's size and field offsets: the numbers a C++ probe
+/// prints for the struct titles pass
+/// (`sizeof`/`offsetof`).
+#[cfg(test)]
+macro_rules! assert_layout {
+    ($t:ty, $size:expr, { $($field:ident: $offset:expr),* $(,)? }) => {{
+        assert_eq!(::core::mem::size_of::<$t>(), $size, "size of {}", stringify!($t));
+        $(
+            assert_eq!(
+                ::core::mem::offset_of!($t, $field),
+                $offset,
+                "{}.{}",
+                stringify!($t),
+                stringify!($field)
+            );
+        )*
+    }};
+}
+
 mod host;
 pub mod modules;
 mod registry;
 pub mod runtime;
+mod stream_watch;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use victory_gpu::console;
+#[cfg(windows)]
+pub use victory_gpu::pipeline::known as known_pipelines;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;
@@ -91,6 +113,25 @@ mod tests {
             r.classify("api-ms-win-core-synch-l1-1-0.dll", &name("Sleep")),
             None
         );
+    }
+
+    /// ExitProcess is an exit a title can reach without the CRT's exit:
+    /// it must be ours, so the loader's process-detach notices run before
+    /// the host ends the process.
+    #[test]
+    fn exit_process_resolves_to_our_export() {
+        let r = HleResolver::default();
+        for dll in [
+            "kernel32.dll",
+            "kernelbase.dll",
+            "api-ms-win-core-processthreads-l1-1-0.dll",
+        ] {
+            assert_eq!(
+                r.classify(dll, &name("ExitProcess")),
+                Some(Provenance::Hle),
+                "{dll}"
+            );
+        }
     }
 
     #[cfg(windows)]

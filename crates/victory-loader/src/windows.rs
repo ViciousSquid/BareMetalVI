@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::ffi::{CString, c_void};
 use std::os::windows::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
@@ -85,18 +85,16 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
     }
     // The title's DLLs' 256-bit stores split too, each from its own list
-    // (`VICTORY_PATCH_WIDE_DIR/<first 16 hex digits of the image's hash>.txt`,
-    // made with `cargo xtask wide-stores`); the executable's comes from
-    // `VICTORY_PATCH_WIDE` (`apps/victory/src/run.rs`).
+    // (`<first 16 hex digits of the image's hash>.txt` in
+    // `VICTORY_PATCH_WIDE_DIR`, else in the cache's `wide` folder when
+    // fault tracking runs under Rosetta; made with `cargo xtask
+    // wide-stores`); the executable's is found in `apps/victory/src/run.rs`.
     if loaded.info.is_dll()
-        && let Some(dir) = std::env::var_os("VICTORY_PATCH_WIDE_DIR").filter(|v| !v.is_empty())
+        && let Some(list) =
+            crate::wide::list_for(prepared.original_hash.to_hex().as_str(), &loaded.path)
     {
-        let hex = prepared.original_hash.to_hex();
-        let list = Path::new(&dir).join(format!("{}.txt", &hex.as_str()[..16]));
-        if list.is_file() {
-            let (n, refused) = crate::wide::patch(loaded.base() as u64, &list);
-            tracing::info!(image = %loaded.path.display(), n, refused, "wide stores of a title DLL split");
-        }
+        let (n, refused) = crate::wide::patch(loaded.base() as u64, &list);
+        tracing::info!(image = %loaded.path.display(), n, refused, "wide stores of a title DLL split");
     }
     tracing::info!(
         base = format_args!("{:#x}", loaded.base()),
@@ -161,8 +159,15 @@ fn map_dll(
     loaded: &mut Vec<(String, LoadedImage)>,
 ) -> Result<()> {
     let name = name.to_ascii_lowercase();
+    // Preserve host/HLE filtering: only names selected as title DLLs are paths.
+    if !seen.insert(name.clone()) || !wanted(&name) {
+        return Ok(());
+    }
+    if !is_simple_title_dll_name(&name) {
+        return Ok(());
+    }
     let path = dirs.0.join(&name);
-    if !seen.insert(name.clone()) || !wanted(&name) || !path.is_file() {
+    if !path.is_file() {
         return Ok(());
     }
     let original = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
@@ -171,6 +176,15 @@ fn map_dll(
     map_imports(&image.info, dirs, wanted, seen, loaded)?;
     loaded.push((name, image));
     Ok(())
+}
+
+/// Returns whether a title DLL name is exactly one normal path component.
+///
+/// This is deliberately lexical. Containment through symlinks/reparse points
+/// would require separate canonicalization as future defense in depth.
+fn is_simple_title_dll_name(name: &str) -> bool {
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
 }
 
 /// Resolves through `inner`, then through the exports of the title's DLLs.
@@ -437,5 +451,42 @@ impl LoadedImage {
         crate::threads::unmapped(self.base());
         // SAFETY: guaranteed by the caller.
         unsafe { FreeLibrary(self.module) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_simple_title_dll_name;
+
+    #[test]
+    fn accepts_a_normal_title_dll_name() {
+        assert!(is_simple_title_dll_name("title.dll"));
+    }
+
+    #[test]
+    fn rejects_parent_components_in_title_dll_names() {
+        for name in ["../outside.dll", r"..\outside.dll"] {
+            assert!(!is_simple_title_dll_name(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_subdirectories_in_title_dll_names() {
+        for name in ["subdir/title.dll", r"subdir\title.dll"] {
+            assert!(!is_simple_title_dll_name(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_absolute_and_prefixed_title_dll_names() {
+        for name in [
+            r"\outside.dll",
+            r"C:\outside.dll",
+            "C:/outside.dll",
+            r"\\server\share\outside.dll",
+            r"\\?\C:\outside.dll",
+        ] {
+            assert!(!is_simple_title_dll_name(name), "{name:?}");
+        }
     }
 }

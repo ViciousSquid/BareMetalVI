@@ -20,6 +20,8 @@ use crate::list_bench::gfx10;
 use crate::object::{S_OK, This, guid, slot};
 use crate::pipeline::thread_dispatch_tests::read_texture_row;
 
+pub(super) mod write_analysis;
+
 const TEXELS: u32 = 128;
 const ALIGN: usize = 64 << 10;
 const NONE: u32 = u32::MAX;
@@ -440,3 +442,5 @@ fn synthetic_prewarm_cache() {
         _ => panic!("unknown synthetic phase"),
     }
 }
+
+mod spill_publication;

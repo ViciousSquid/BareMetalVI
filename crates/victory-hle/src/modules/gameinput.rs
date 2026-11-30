@@ -61,7 +61,7 @@ const KEYBOARD: usize = PADS + 1;
 const DEVICES: usize = PADS + 2;
 
 /// Readings kept per device for next/previous lookups.
-const HISTORY: usize = 32;
+const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
@@ -1337,6 +1337,28 @@ fn held_at(script: &[Scripted], now: Duration) -> Vec<u8> {
         .collect()
 }
 
+/// The whole file, read with plain reads and nothing else. `std::fs::read`
+/// and `File::read_to_end` first ask for the file's size, and Wine answers
+/// `GetFileInformationByHandle` with a volume query that waits on the mount
+/// manager (`IOCTL_MOUNTMGR_QUERY_UNIX_DRIVE`). On macOS that query was seen
+/// to hang for good mid-run, and with it the input poll, which reads this
+/// file: no key from the file or the host was taken again.
+#[cfg(any(test, windows))]
+fn read_plain(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => return Ok(bytes),
+            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// The complete `\n`-terminated lines in `bytes`, and how many bytes they
 /// span. A trailing line without `\n` is left alone: its writer may still
 /// be writing it, so it is consumed only once the `\n` arrives.
@@ -1391,7 +1413,7 @@ impl FileKeys {
             return;
         }
         self.looked = now;
-        let Ok(bytes) = std::fs::read(path) else {
+        let Ok(bytes) = read_plain(path) else {
             return;
         };
         let offset = self.offset as usize;
@@ -1660,6 +1682,17 @@ mod script_tests {
         assert_eq!(keys.take_held(s(1.7)), Some(0x28));
         assert_eq!(keys.take_held(s(2.0)), None);
         assert_eq!(keys.take_held(s(2.2)), Some(0x1B)); // Esc
+    }
+
+    #[test]
+    fn keys_file_reads_past_one_chunk() {
+        // `read_plain` reads in 4 KiB chunks: a longer file is read whole.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.txt");
+        let bytes: Vec<u8> = (0..10_000u32).map(|i| b'a' + (i % 26) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(read_plain(&path).unwrap(), bytes);
+        assert!(read_plain(&dir.path().join("missing.txt")).is_err());
     }
 
     #[test]
@@ -2142,6 +2175,34 @@ mod tests {
     }
 
     #[test]
+    fn a_gamepad_reading_survives_255_changes_and_expires_on_the_next() {
+        let (hub, host) = fake();
+        host.lock().unwrap().pads[1] = Some(PadState { left_x: -1.0, ..Default::default() });
+        hub.poll();
+        let first = current(hub, GAMEPAD_KIND, 1).unwrap();
+
+        // One device changes between frames while the title keeps its last reading.
+        for i in 0..255 {
+            let x = if i % 2 == 0 { 1.0 } else { -1.0 };
+            host.lock().unwrap().pads[1].as_mut().unwrap().left_x = x;
+            hub.poll();
+        }
+        let second = walk(hub, 0x28, first).unwrap();
+        assert_eq!(stamp(second).1, stamp(first).1 + 1);
+        assert_eq!(pad(second).left_x, 1.0);
+
+        host.lock().unwrap().pads[1].as_mut().unwrap().left_x = -1.0;
+        hub.poll();
+        assert_eq!(walk(hub, 0x28, first), Err(REFERENCE_TOO_OLD));
+        let third = walk(hub, 0x28, second).unwrap();
+        assert_eq!(stamp(third).1, stamp(second).1 + 1);
+        assert_eq!(pad(third).left_x, -1.0);
+        for r in [first, second, third] {
+            release(r);
+        }
+    }
+
+    #[test]
     fn with_no_device_readings_are_walked_across_devices_in_time_order() {
         type Walk = extern "system" fn(This, *const Reading, u32, *const Device, Out) -> HRESULT;
         let any = |hub: &Hub, offset, from, kind| {
@@ -2610,5 +2671,26 @@ mod tests {
         release(r);
         assert_eq!((state.left_x, state.left_y), (0.0, 0.0));
         assert!(state.right_x == 0.0 && (state.right_y - 0.5).abs() < 1e-6);
+    }
+}
+
+/// Sizes and offsets as the GDK 2610 headers lay them out (a C++ probe
+/// compiled against them).
+#[cfg(test)]
+mod abi {
+    use super::*;
+
+    #[test]
+    fn layouts_match_the_gdk() {
+        assert_layout!(PadState, 28, {
+            buttons: 0, left_trigger: 4, right_trigger: 8, left_x: 12, left_y: 16, right_x: 20,
+            right_y: 24,
+        });
+        assert_layout!(KeyState, 12, { scan_code: 0, code_point: 4, virtual_key: 8, dead_key: 9 });
+        assert_layout!(DeviceInfo, 320, {
+            size: 0, vendor: 4, product: 6, revision: 8, interface: 10, collection: 11, usage: 12,
+            versions: 16, id: 32, root_id: 64, family: 96, capabilities: 100, supported_input: 104,
+            rumble_motors: 108, rest: 112,
+        });
     }
 }

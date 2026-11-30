@@ -13,12 +13,91 @@
 //! What is behind the traits so far:
 //!
 //! - [`HostGpu`]: what the host GPU can run, command lists, and submission.
-//! - [`HostMemory`]: host buffers, by how the CPU and the GPU share them.
+//! - [`HostMemory`]: host buffers, by how the CPU and the GPU share them, plus
+//!   in-place title buffers and residency.
+//! - [`HostCommands`]: buffer copies, buffer state barriers, global
+//!   shader-write barriers, and closing a list for submission.
+//! - [`HostPipelines`]: host root signature and compute pipeline creation
+//!   (`docs/backend.md`, step 4).
+//! - [`HostCompute`]: compute root signatures, pipelines, root arguments, and
+//!   dispatches.
+//! - [`HostTextures`]: texture copies (subresource, placed footprint, and
+//!   whole resource) and texture state barriers.
+//! - [`HostPresent`]: presenting rendered frames and optional UI overlays
+//!   (`docs/backend.md`, step 5).
+//! - [`HostBackend`] / [`BackendKind`]: selecting the active host backend via
+//!   `VICTORY_HOST` (`d3d12` default, `metal` planned).
+//! - [`HostGraphics`]: fixed-function graphics state, vertex/index buffer
+//!   bindings, draws, and mesh dispatches.
+//! - [`HostRenderTargets`]: binding render/depth targets and clearing
+//!   render-target, depth-stencil, and unordered-access views.
 //!
-//! Not yet: recording commands into a list (`HostList::list` is still a
-//! D3D12 command list, recorded directly), descriptor heaps and views, root
-//! signatures and pipelines, textures, and presentation. `docs/backend.md`
-//! lists the order they are meant to follow in.
+//! Not yet: graphics root bindings, descriptor table bindings, indirect
+//! execution, descriptor heaps and views, graphics pipelines and archives,
+//! and GPU texture detiling.
+//! `docs/backend.md` lists the order they are meant to follow in.
+
+/// Host GPU backend selected by `VICTORY_HOST` (`docs/backend.md`, step 6).
+///
+/// D3D12 stays the default while the Metal backend is built out behind the
+/// traits in this module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum BackendKind {
+    #[default]
+    D3D12,
+    Metal,
+}
+
+impl BackendKind {
+    /// Environment variable selecting the host backend (`d3d12` or `metal`).
+    pub(crate) const ENV: &str = "VICTORY_HOST";
+
+    /// Canonical lowercase backend name (`"d3d12"` or `"metal"`).
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::D3D12 => "d3d12",
+            Self::Metal => "metal",
+        }
+    }
+
+    /// Reads [`Self::ENV`], defaulting to [`BackendKind::D3D12`] when unset,
+    /// empty, or unrecognized.
+    pub(crate) fn from_env() -> Self {
+        Self::parse_os(std::env::var_os(Self::ENV).as_deref())
+    }
+
+    /// Parses a `VICTORY_HOST` value (`"d3d12"` / `"d3d"` or `"metal"` /
+    /// `"mtl"`, ASCII case-insensitive, trimmed), falling back to D3D12.
+    pub(crate) fn parse_os(value: Option<&std::ffi::OsStr>) -> Self {
+        let Some(raw) = value.and_then(|v| v.to_str()) else {
+            return Self::D3D12;
+        };
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "d3d12" | "d3d" => Self::D3D12,
+            "metal" | "mtl" => Self::Metal,
+            other => {
+                tracing::warn!(
+                    value = other,
+                    env = Self::ENV,
+                    "unknown host backend; defaulting to d3d12"
+                );
+                Self::D3D12
+            }
+        }
+    }
+}
+
+/// Identifies the active host GPU backend (`docs/backend.md`, step 6).
+#[allow(dead_code)]
+pub(crate) trait HostBackend: Send + Sync {
+    /// Active backend implementation.
+    fn kind(&self) -> BackendKind;
+
+    /// Canonical lowercase name of the active backend.
+    fn name(&self) -> &'static str {
+        self.kind().as_str()
+    }
+}
 
 /// The host GPU: what it can run, its command lists, and its submissions.
 pub(crate) trait HostGpu: Send + Sync {
@@ -56,12 +135,37 @@ pub(crate) trait HostGpu: Send + Sync {
     fn execute(&self, runs: &[&Self::List]);
 }
 
+/// A host buffer placed directly over title memory (zero-copy).
+///
+/// On D3D12 this is either an `OpenExistingHeapFromAddress*` placed buffer
+/// (where the host supports it) or a `mach_vm_remap`-aliased write-back L0
+/// buffer under D3DMetal (#207). On Metal it is a `newBufferWithBytesNoCopy`
+/// buffer kept resident by `residency`.
+pub(crate) struct TitleBuffer<B, R> {
+    /// The host buffer backing `[address, address + len)`.
+    pub buffer: B,
+    /// CPU address of byte 0 of the title range (the mapped host buffer view
+    /// under `mach_vm_remap`, or `address as *mut u8` for in-place heaps and
+    /// Metal no-copy buffers).
+    pub cpu: *mut u8,
+    /// Byte offset inside `buffer` where byte 0 of the title range starts.
+    pub offset: u64,
+    /// Host GPU virtual address of byte 0 of the title range.
+    pub gpu: u64,
+    /// Keeps the underlying heap or residency-set membership alive for as
+    /// long as this buffer lives. Declared after `buffer` so `buffer` drops
+    /// first.
+    pub residency: R,
+}
+
 /// Host buffers, by how the CPU and the GPU share them. Each mapped buffer
 /// comes with the CPU address of its first byte, valid while the buffer
 /// lives.
 pub(crate) trait HostMemory: Send + Sync {
     /// A host buffer.
     type Buffer;
+    /// Keeps an in-place [`TitleBuffer`] backing alive and resident.
+    type Residency: Send + Sync;
 
     /// A buffer only the GPU reads and writes, ready to be copied into.
     fn default_buffer(&self, size: u64) -> Option<Self::Buffer>;
@@ -75,4 +179,1290 @@ pub(crate) trait HostMemory: Send + Sync {
     /// A buffer in memory that the CPU reads and writes quickly and that
     /// shaders read and write too: for host copies of title memory.
     fn shared_buffer(&self, size: u64) -> Option<(Self::Buffer, *mut u8)>;
+
+    /// A zero-copy host buffer over `[address, address + len)` of title
+    /// memory, or `None` when the host does not support in-place title memory
+    /// or refuses this range.
+    ///
+    /// When `preserve_contents` is true, existing bytes in `[address, address + len)`
+    /// must survive (needed when the host remaps pages rather than wrapping
+    /// existing physical pages in place).
+    ///
+    /// # Safety
+    /// `[address, address + len)` must be committed, page-aligned, owned by
+    /// the caller, and stay mapped while the returned buffer lives.
+    unsafe fn title_buffer(
+        &self,
+        address: usize,
+        len: usize,
+        preserve_contents: bool,
+    ) -> Option<TitleBuffer<Self::Buffer, Self::Residency>>;
+
+    /// Ensures every live in-place title buffer is resident on the host GPU
+    /// before a submission runs (commits a Metal residency set; a no-op on
+    /// D3D12 where heaps stay resident while held by [`Self::Residency`]).
+    fn make_title_memory_resident(&self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HostMemory, TitleBuffer};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct MockBuffer(Arc<Mutex<Vec<&'static str>>>);
+
+    impl Drop for MockBuffer {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().push("buffer");
+        }
+    }
+
+    struct MockResidency {
+        live: Arc<AtomicUsize>,
+        drops: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Drop for MockResidency {
+        fn drop(&mut self) {
+            self.live.fetch_sub(1, Ordering::Relaxed);
+            self.drops.lock().unwrap().push("residency");
+        }
+    }
+
+    struct MockHost {
+        live: Arc<AtomicUsize>,
+        commits: AtomicUsize,
+        drops: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl HostMemory for MockHost {
+        type Buffer = MockBuffer;
+        type Residency = MockResidency;
+
+        fn default_buffer(&self, _size: u64) -> Option<Self::Buffer> {
+            None
+        }
+
+        fn upload_buffer(&self, _size: u64) -> Option<(Self::Buffer, *mut u8)> {
+            None
+        }
+
+        fn readback_buffer(&self, _size: u64) -> Option<(Self::Buffer, *mut u8)> {
+            None
+        }
+
+        fn shared_buffer(&self, _size: u64) -> Option<(Self::Buffer, *mut u8)> {
+            None
+        }
+
+        unsafe fn title_buffer(
+            &self,
+            address: usize,
+            len: usize,
+            _preserve_contents: bool,
+        ) -> Option<TitleBuffer<Self::Buffer, Self::Residency>> {
+            if address == 0 || len == 0 {
+                return None;
+            }
+            self.live.fetch_add(1, Ordering::Relaxed);
+            Some(TitleBuffer {
+                buffer: MockBuffer(self.drops.clone()),
+                cpu: address as *mut u8,
+                offset: 0,
+                gpu: 0x1000_0000 + address as u64,
+                residency: MockResidency {
+                    live: self.live.clone(),
+                    drops: self.drops.clone(),
+                },
+            })
+        }
+
+        fn make_title_memory_resident(&self) {
+            self.commits.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn title_buffer_drops_buffer_before_residency_and_tracks_commits() {
+        let host = MockHost {
+            live: Arc::new(AtomicUsize::new(0)),
+            commits: AtomicUsize::new(0),
+            drops: Arc::new(Mutex::new(Vec::new())),
+        };
+        let mut backing = [0u8; 64];
+        let tb = unsafe {
+            // SAFETY: valid test stack buffer.
+            host.title_buffer(backing.as_mut_ptr() as usize, backing.len(), true)
+        }
+        .expect("title_buffer");
+        assert_eq!(host.live.load(Ordering::Relaxed), 1);
+        host.make_title_memory_resident();
+        assert_eq!(host.commits.load(Ordering::Relaxed), 1);
+        drop(tb);
+        assert_eq!(host.live.load(Ordering::Relaxed), 0);
+        assert_eq!(*host.drops.lock().unwrap(), vec!["buffer", "residency"]);
+    }
+}
+
+/// How the GPU uses a host buffer on either side of a barrier.
+///
+/// D3D12 turns these into resource-state transitions; a Metal host has no
+/// per-buffer layout states and only needs execution and memory ordering
+/// where a write precedes a later read or write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BufferState {
+    /// Default / shared state between submissions and CPU refreshes.
+    Common,
+    /// Unordered shader writes (and read-modify-write).
+    UnorderedAccess,
+    /// Shader reads from any stage.
+    ShaderRead,
+    /// Source of a GPU copy.
+    CopySource,
+    /// Destination of a GPU copy.
+    CopyDest,
+    /// Argument buffer read by an indirect draw or dispatch.
+    IndirectArgument,
+}
+
+/// Copy and barrier commands recorded into a host command list.
+///
+/// The first slice of command recording moved behind a trait
+/// (`docs/backend.md`, step 1): buffer copies, buffer state transitions,
+/// global shader-write barriers, and closing the list for submission.
+/// Draws, dispatches and bindings stay on `HostList::list` until the next
+/// step.
+#[allow(dead_code)]
+pub(crate) trait HostCommands {
+    /// A host buffer, matching [`HostMemory::Buffer`].
+    type Buffer;
+
+    /// Copies `bytes` from `src` at `src_offset` into `dst` at `dst_offset`.
+    fn copy_buffer(
+        &self,
+        dst: &Self::Buffer,
+        dst_offset: u64,
+        src: &Self::Buffer,
+        src_offset: u64,
+        bytes: u64,
+    );
+
+    /// Copies the whole `src` buffer into `dst`.
+    fn copy_whole_buffer(&self, dst: &Self::Buffer, src: &Self::Buffer);
+
+    /// Orders every shader write recorded earlier on this list before any
+    /// shader read or write recorded after it.
+    fn uav_barrier(&self);
+
+    /// Moves a buffer from `before` to `after`.
+    fn buffer_barrier(
+        &self,
+        buffer: &Self::Buffer,
+        before: BufferState,
+        after: BufferState,
+    ) {
+        self.buffer_barriers(&[(buffer, before, after)], false);
+    }
+
+    /// Batches buffer transitions (and, when `with_uav` is true, a global
+    /// shader-write barrier) into one host barrier call.
+    fn buffer_barriers(
+        &self,
+        transitions: &[(&Self::Buffer, BufferState, BufferState)],
+        with_uav: bool,
+    );
+
+    /// Closes the list so [`HostGpu::execute`] can run it.
+    fn close(&self);
+}
+
+/// Root signature and compiled pipeline creation (`docs/backend.md`, step 4).
+#[allow(dead_code)]
+pub(crate) trait HostPipelines: Send + Sync {
+    /// A host root signature (`ID3D12RootSignature` under D3D12).
+    type RootSignature;
+    /// A compiled pipeline state object (`ID3D12PipelineState` under D3D12).
+    type PipelineState;
+    /// Why root signature or pipeline creation failed.
+    type PipelineError;
+
+    /// Creates a root signature from serialized root signature bytes (or an
+    /// embedded DXBC/DXIL container).
+    fn create_root_signature(
+        &self,
+        blob: &[u8],
+    ) -> Result<Self::RootSignature, Self::PipelineError>;
+
+    /// Compiles/creates a compute pipeline state from `root` and DXIL/DXBC
+    /// shader `bytecode`.
+    fn create_compute_pipeline(
+        &self,
+        root: &Self::RootSignature,
+        bytecode: &[u8],
+    ) -> Result<Self::PipelineState, Self::PipelineError>;
+}
+
+/// Compute pipeline, root argument, and dispatch commands recorded into a
+/// host command list (`docs/backend.md`, step 1).
+#[allow(dead_code)]
+pub(crate) trait HostCompute {
+    /// A host root signature.
+    type RootSignature;
+    /// A host pipeline state.
+    type PipelineState;
+
+    /// Binds the compute root signature.
+    fn set_compute_root_signature(&self, root: &Self::RootSignature);
+
+    /// Binds a pipeline state.
+    fn set_pipeline_state(&self, pipeline: &Self::PipelineState);
+
+    /// Sets `words` as consecutive 32-bit compute root constants starting at
+    /// `offset` dwords in root parameter `slot`.
+    fn set_compute_constants(&self, slot: u32, words: &[u32], offset: u32);
+
+    /// Sets a single 32-bit compute root constant at `offset` dwords in `slot`.
+    fn set_compute_constant(&self, slot: u32, value: u32, offset: u32) {
+        self.set_compute_constants(slot, &[value], offset);
+    }
+
+    /// Sets a compute root constant buffer view by host GPU virtual address.
+    fn set_compute_cbv(&self, slot: u32, gpu_address: u64);
+
+    /// Sets a compute root shader resource view by host GPU virtual address.
+    fn set_compute_srv(&self, slot: u32, gpu_address: u64);
+
+    /// Sets a compute root unordered access view by host GPU virtual address.
+    fn set_compute_uav(&self, slot: u32, gpu_address: u64);
+
+    /// Dispatches `x` by `y` by `z` compute thread groups.
+    fn dispatch(&self, x: u32, y: u32, z: u32);
+}
+
+/// D3D12 resource state bits for a host texture barrier.
+///
+/// Wraps the state bitmask directly so arbitrary tracked read-state
+/// combinations pass through unchanged until non-D3D12 hosts translate them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TextureState(pub(crate) u32);
+
+#[allow(dead_code)]
+impl TextureState {
+    pub(crate) const COMMON: Self = Self(0);
+    pub(crate) const UNORDERED_ACCESS: Self = Self(0x8);
+    pub(crate) const NON_PIXEL_SHADER_RESOURCE: Self = Self(0x40);
+    pub(crate) const PIXEL_SHADER_RESOURCE: Self = Self(0x80);
+    pub(crate) const SHADER_RESOURCE: Self = Self(0x40 | 0x80);
+    pub(crate) const COPY_DEST: Self = Self(0x400);
+    pub(crate) const COPY_SOURCE: Self = Self(0x800);
+}
+
+/// A placed texture subresource footprint inside a host buffer, matching
+/// D3D12's `D3D12_PLACED_SUBRESOURCE_FOOTPRINT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TextureFootprint {
+    pub(crate) offset: u64,
+    pub(crate) format: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) depth: u32,
+    pub(crate) row_pitch: u32,
+}
+
+/// An axis-aligned sub-box within a texture or placed footprint, matching
+/// D3D12's `D3D12_BOX`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TextureBox {
+    pub(crate) left: u32,
+    pub(crate) top: u32,
+    pub(crate) front: u32,
+    pub(crate) right: u32,
+    pub(crate) bottom: u32,
+    pub(crate) back: u32,
+}
+
+/// Which part of a host resource a texture copy reads from or writes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TextureCopyLocation<'a, R> {
+    /// Subresource `index` of a host texture.
+    Subresource { resource: &'a R, index: u32 },
+    /// A linear texture footprint placed inside a host buffer.
+    PlacedFootprint {
+        resource: &'a R,
+        footprint: TextureFootprint,
+    },
+}
+
+/// Texture copies and texture state transitions recorded on a command list
+/// (`docs/backend.md`, step 1).
+#[allow(dead_code)]
+pub(crate) trait HostTextures {
+    /// A host texture or staging/readback buffer.
+    type Resource;
+
+    /// Moves a texture from `before` to `after`.
+    fn texture_barrier(
+        &self,
+        resource: &Self::Resource,
+        before: TextureState,
+        after: TextureState,
+    ) {
+        self.texture_barriers(&[(resource, before, after)]);
+    }
+
+    /// Batches texture state transitions into one host barrier call.
+    fn texture_barriers(&self, transitions: &[(&Self::Resource, TextureState, TextureState)]);
+
+    /// Copies `src` (subresource or placed buffer footprint) into `dst` at
+    /// texel coordinates `(x, y, z)`, optionally restricted to `src_box`.
+    fn copy_texture_region(
+        &self,
+        dst: &TextureCopyLocation<'_, Self::Resource>,
+        x: u32,
+        y: u32,
+        z: u32,
+        src: &TextureCopyLocation<'_, Self::Resource>,
+        src_box: Option<&TextureBox>,
+    );
+
+    /// Copies the whole `src` texture into `dst`.
+    fn copy_texture_resource(&self, dst: &Self::Resource, src: &Self::Resource);
+}
+
+/// Frame presentation onto the host output (`docs/backend.md`, step 5).
+#[allow(dead_code)]
+pub(crate) trait HostPresent: Send + Sync {
+    /// A host texture resource (`ID3D12Resource` under D3D12).
+    type Texture;
+
+    /// Presents `texture` (currently in `state`) for `frame`, optionally
+    /// blending `overlay` (with its state). Returns `None` when nothing was
+    /// presented, or `Some(black)` where diagnostics report black frames.
+    fn present(
+        &self,
+        texture: &Self::Texture,
+        state: u32,
+        overlay: Option<(&Self::Texture, u32)>,
+        frame: u64,
+    ) -> Option<bool>;
+}
+
+/// A rasterizer viewport matching `D3D12_VIEWPORT`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Viewport {
+    pub(crate) top_left_x: f32,
+    pub(crate) top_left_y: f32,
+    pub(crate) width: f32,
+    pub(crate) height: f32,
+    pub(crate) min_depth: f32,
+    pub(crate) max_depth: f32,
+}
+
+/// An integer scissor rectangle matching Win32 `RECT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HostRect {
+    pub(crate) left: i32,
+    pub(crate) top: i32,
+    pub(crate) right: i32,
+    pub(crate) bottom: i32,
+}
+
+/// An axis-aligned integer clear rectangle matching Win32 `RECT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ClearRect {
+    pub(crate) left: i32,
+    pub(crate) top: i32,
+    pub(crate) right: i32,
+    pub(crate) bottom: i32,
+}
+
+/// A vertex buffer slice bound to an input slot (`D3D12_VERTEX_BUFFER_VIEW`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct VertexBufferView {
+    pub(crate) gpu_address: u64,
+    pub(crate) size_bytes: u32,
+    pub(crate) stride_bytes: u32,
+}
+
+/// An index buffer slice (`D3D12_INDEX_BUFFER_VIEW`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct IndexBufferView {
+    pub(crate) gpu_address: u64,
+    pub(crate) size_bytes: u32,
+    pub(crate) format: u32,
+}
+
+/// Fixed-function graphics state, input assembly, and draw calls recorded on
+/// a host command list (`docs/backend.md`, step 1).
+#[allow(dead_code)]
+pub(crate) trait HostGraphics {
+    /// Sets the primitive topology enum value (`D3D_PRIMITIVE_TOPOLOGY`).
+    fn set_primitive_topology(&self, topology: u32);
+
+    /// Sets the active rasterizer viewports.
+    fn set_viewports(&self, viewports: &[Viewport]);
+
+    /// Sets the active scissor rectangles.
+    fn set_scissor_rects(&self, rects: &[HostRect]);
+
+    /// Sets or clears the output-merger blend factor.
+    fn set_blend_factor(&self, factor: Option<[f32; 4]>);
+
+    /// Sets the output-merger stencil reference value.
+    fn set_stencil_ref(&self, reference: u32);
+
+    /// Sets the depth-bounds test range when supported on this list.
+    fn set_depth_bounds(&self, min: f32, max: f32);
+
+    /// Binds vertex buffer views starting at `start_slot`.
+    fn set_vertex_buffers(&self, start_slot: u32, views: &[VertexBufferView]);
+
+    /// Binds or clears the index buffer view.
+    fn set_index_buffer(&self, view: Option<&IndexBufferView>);
+
+    /// Records a non-indexed instanced draw.
+    fn draw_instanced(
+        &self,
+        vertex_count: u32,
+        instance_count: u32,
+        start_vertex: u32,
+        start_instance: u32,
+    );
+
+    /// Records an indexed instanced draw.
+    fn draw_indexed_instanced(
+        &self,
+        index_count: u32,
+        instance_count: u32,
+        start_index: u32,
+        base_vertex: i32,
+        start_instance: u32,
+    );
+
+    /// Records a mesh-shader dispatch; returns `false` if mesh shading is
+    /// unavailable on this list.
+    fn dispatch_mesh(&self, x: u32, y: u32, z: u32) -> bool;
+}
+
+/// Output-merger target bindings and view clear commands recorded on a host
+/// command list (`docs/backend.md`, step 1).
+#[allow(dead_code)]
+pub(crate) trait HostRenderTargets {
+    /// A host texture or buffer (`ID3D12Resource` under D3D12).
+    type Resource;
+    /// A host render-target view handle (`D3D12_CPU_DESCRIPTOR_HANDLE` under D3D12).
+    type RenderTargetView;
+    /// A host depth-stencil view handle (`D3D12_CPU_DESCRIPTOR_HANDLE` under D3D12).
+    type DepthStencilView;
+    /// A CPU-only descriptor handle for unordered-access clears.
+    type CpuView;
+    /// A shader-visible GPU descriptor handle for unordered-access clears.
+    type GpuView;
+
+    /// Binds render targets and an optional depth-stencil target on the list.
+    fn set_render_targets(
+        &self,
+        rtvs: &[Self::RenderTargetView],
+        dsv: Option<&Self::DepthStencilView>,
+    );
+
+    /// Clears a render-target view to `color`, optionally restricted to `rects`.
+    fn clear_render_target_view(
+        &self,
+        rtv: &Self::RenderTargetView,
+        color: [f32; 4],
+        rects: &[ClearRect],
+    );
+
+    /// Clears depth and/or stencil planes of `dsv`, optionally restricted to `rects`.
+    fn clear_depth_stencil_view(
+        &self,
+        dsv: &Self::DepthStencilView,
+        clear_flags: u32,
+        depth: f32,
+        stencil: u8,
+        rects: &[ClearRect],
+    );
+
+    /// Clears an unordered-access view with float `values`.
+    fn clear_unordered_access_view_float(
+        &self,
+        gpu: &Self::GpuView,
+        cpu: &Self::CpuView,
+        resource: &Self::Resource,
+        values: [f32; 4],
+        rects: &[ClearRect],
+    );
+
+    /// Clears an unordered-access view with unsigned-int `values`.
+    fn clear_unordered_access_view_uint(
+        &self,
+        gpu: &Self::GpuView,
+        cpu: &Self::CpuView,
+        resource: &Self::Resource,
+        values: [u32; 4],
+        rects: &[ClearRect],
+    );
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::{
+        BufferState, ClearRect, HostCommands, HostCompute, HostGraphics, HostRect,
+        HostRenderTargets, HostTextures, IndexBufferView, TextureBox, TextureCopyLocation,
+        TextureFootprint, TextureState, VertexBufferView, Viewport,
+    };
+    use std::cell::RefCell;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum RecordedLocation {
+        Subresource { resource: u32, index: u32 },
+        PlacedFootprint { resource: u32, footprint: TextureFootprint },
+    }
+
+    impl From<&TextureCopyLocation<'_, u32>> for RecordedLocation {
+        fn from(loc: &TextureCopyLocation<'_, u32>) -> Self {
+            match *loc {
+                TextureCopyLocation::Subresource { resource, index } => Self::Subresource {
+                    resource: *resource,
+                    index,
+                },
+                TextureCopyLocation::PlacedFootprint { resource, footprint } => {
+                    Self::PlacedFootprint {
+                        resource: *resource,
+                        footprint,
+                    }
+                }
+            }
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Op {
+        CopyBuffer {
+            dst: u32,
+            dst_offset: u64,
+            src: u32,
+            src_offset: u64,
+            bytes: u64,
+        },
+        CopyWhole {
+            dst: u32,
+            src: u32,
+        },
+        UavBarrier,
+        BufferBarriers {
+            transitions: Vec<(u32, BufferState, BufferState)>,
+            with_uav: bool,
+        },
+        TextureBarriers(Vec<(u32, TextureState, TextureState)>),
+        CopyTextureRegion {
+            dst: RecordedLocation,
+            at: [u32; 3],
+            src: RecordedLocation,
+            src_box: Option<TextureBox>,
+        },
+        CopyTextureResource {
+            dst: u32,
+            src: u32,
+        },
+        SetPrimitiveTopology(u32),
+        SetViewports(Vec<Viewport>),
+        SetScissorRects(Vec<HostRect>),
+        SetBlendFactor(Option<[f32; 4]>),
+        SetStencilRef(u32),
+        SetDepthBounds(f32, f32),
+        SetVertexBuffers(u32, Vec<VertexBufferView>),
+        SetIndexBuffer(Option<IndexBufferView>),
+        DrawInstanced(u32, u32, u32, u32),
+        DrawIndexedInstanced(u32, u32, u32, i32, u32),
+        DispatchMesh(u32, u32, u32),
+        SetRenderTargets(Vec<usize>, Option<usize>),
+        ClearRtv(usize, [f32; 4], Vec<ClearRect>),
+        ClearDsv(usize, u32, f32, u8, Vec<ClearRect>),
+        ClearUavFloat(u64, usize, u32, [f32; 4], Vec<ClearRect>),
+        ClearUavUint(u64, usize, u32, [u32; 4], Vec<ClearRect>),
+        Close,
+    }
+
+    #[derive(Default)]
+    struct RecordingList {
+        ops: RefCell<Vec<Op>>,
+    }
+
+    impl HostCommands for RecordingList {
+        type Buffer = u32;
+
+        fn copy_buffer(
+            &self,
+            dst: &u32,
+            dst_offset: u64,
+            src: &u32,
+            src_offset: u64,
+            bytes: u64,
+        ) {
+            self.ops.borrow_mut().push(Op::CopyBuffer {
+                dst: *dst,
+                dst_offset,
+                src: *src,
+                src_offset,
+                bytes,
+            });
+        }
+
+        fn copy_whole_buffer(&self, dst: &u32, src: &u32) {
+            self.ops.borrow_mut().push(Op::CopyWhole {
+                dst: *dst,
+                src: *src,
+            });
+        }
+
+        fn uav_barrier(&self) {
+            self.ops.borrow_mut().push(Op::UavBarrier);
+        }
+
+        fn buffer_barriers(
+            &self,
+            transitions: &[(&u32, BufferState, BufferState)],
+            with_uav: bool,
+        ) {
+            self.ops.borrow_mut().push(Op::BufferBarriers {
+                transitions: transitions.iter().map(|&(b, from, to)| (*b, from, to)).collect(),
+                with_uav,
+            });
+        }
+
+        fn close(&self) {
+            self.ops.borrow_mut().push(Op::Close);
+        }
+    }
+
+    impl HostTextures for RecordingList {
+        type Resource = u32;
+
+        fn texture_barriers(&self, transitions: &[(&u32, TextureState, TextureState)]) {
+            self.ops.borrow_mut().push(Op::TextureBarriers(
+                transitions
+                    .iter()
+                    .map(|&(resource, before, after)| (*resource, before, after))
+                    .collect(),
+            ));
+        }
+
+        fn copy_texture_region(
+            &self,
+            dst: &TextureCopyLocation<'_, u32>,
+            x: u32,
+            y: u32,
+            z: u32,
+            src: &TextureCopyLocation<'_, u32>,
+            src_box: Option<&TextureBox>,
+        ) {
+            self.ops.borrow_mut().push(Op::CopyTextureRegion {
+                dst: dst.into(),
+                at: [x, y, z],
+                src: src.into(),
+                src_box: src_box.copied(),
+            });
+        }
+
+        fn copy_texture_resource(&self, dst: &u32, src: &u32) {
+            self.ops.borrow_mut().push(Op::CopyTextureResource {
+                dst: *dst,
+                src: *src,
+            });
+        }
+    }
+
+    impl HostGraphics for RecordingList {
+        fn set_primitive_topology(&self, topology: u32) {
+            self.ops.borrow_mut().push(Op::SetPrimitiveTopology(topology));
+        }
+
+        fn set_viewports(&self, viewports: &[Viewport]) {
+            self.ops.borrow_mut().push(Op::SetViewports(viewports.to_vec()));
+        }
+
+        fn set_scissor_rects(&self, rects: &[HostRect]) {
+            self.ops.borrow_mut().push(Op::SetScissorRects(rects.to_vec()));
+        }
+
+        fn set_blend_factor(&self, factor: Option<[f32; 4]>) {
+            self.ops.borrow_mut().push(Op::SetBlendFactor(factor));
+        }
+
+        fn set_stencil_ref(&self, reference: u32) {
+            self.ops.borrow_mut().push(Op::SetStencilRef(reference));
+        }
+
+        fn set_depth_bounds(&self, min: f32, max: f32) {
+            self.ops.borrow_mut().push(Op::SetDepthBounds(min, max));
+        }
+
+        fn set_vertex_buffers(&self, start_slot: u32, views: &[VertexBufferView]) {
+            self.ops
+                .borrow_mut()
+                .push(Op::SetVertexBuffers(start_slot, views.to_vec()));
+        }
+
+        fn set_index_buffer(&self, view: Option<&IndexBufferView>) {
+            self.ops.borrow_mut().push(Op::SetIndexBuffer(view.copied()));
+        }
+
+        fn draw_instanced(
+            &self,
+            vertex_count: u32,
+            instance_count: u32,
+            start_vertex: u32,
+            start_instance: u32,
+        ) {
+            self.ops.borrow_mut().push(Op::DrawInstanced(
+                vertex_count,
+                instance_count,
+                start_vertex,
+                start_instance,
+            ));
+        }
+
+        fn draw_indexed_instanced(
+            &self,
+            index_count: u32,
+            instance_count: u32,
+            start_index: u32,
+            base_vertex: i32,
+            start_instance: u32,
+        ) {
+            self.ops.borrow_mut().push(Op::DrawIndexedInstanced(
+                index_count,
+                instance_count,
+                start_index,
+                base_vertex,
+                start_instance,
+            ));
+        }
+
+        fn dispatch_mesh(&self, x: u32, y: u32, z: u32) -> bool {
+            self.ops.borrow_mut().push(Op::DispatchMesh(x, y, z));
+            true
+        }
+    }
+
+    impl HostRenderTargets for RecordingList {
+        type Resource = u32;
+        type RenderTargetView = usize;
+        type DepthStencilView = usize;
+        type CpuView = usize;
+        type GpuView = u64;
+
+        fn set_render_targets(&self, rtvs: &[usize], dsv: Option<&usize>) {
+            self.ops
+                .borrow_mut()
+                .push(Op::SetRenderTargets(rtvs.to_vec(), dsv.copied()));
+        }
+
+        fn clear_render_target_view(&self, rtv: &usize, color: [f32; 4], rects: &[ClearRect]) {
+            self.ops
+                .borrow_mut()
+                .push(Op::ClearRtv(*rtv, color, rects.to_vec()));
+        }
+
+        fn clear_depth_stencil_view(
+            &self,
+            dsv: &usize,
+            clear_flags: u32,
+            depth: f32,
+            stencil: u8,
+            rects: &[ClearRect],
+        ) {
+            self.ops
+                .borrow_mut()
+                .push(Op::ClearDsv(*dsv, clear_flags, depth, stencil, rects.to_vec()));
+        }
+
+        fn clear_unordered_access_view_float(
+            &self,
+            gpu: &u64,
+            cpu: &usize,
+            resource: &u32,
+            values: [f32; 4],
+            rects: &[ClearRect],
+        ) {
+            self.ops.borrow_mut().push(Op::ClearUavFloat(
+                *gpu,
+                *cpu,
+                *resource,
+                values,
+                rects.to_vec(),
+            ));
+        }
+
+        fn clear_unordered_access_view_uint(
+            &self,
+            gpu: &u64,
+            cpu: &usize,
+            resource: &u32,
+            values: [u32; 4],
+            rects: &[ClearRect],
+        ) {
+            self.ops.borrow_mut().push(Op::ClearUavUint(
+                *gpu,
+                *cpu,
+                *resource,
+                values,
+                rects.to_vec(),
+            ));
+        }
+    }
+
+    #[test]
+    fn host_commands_records_copies_barriers_and_close() {
+        let list = RecordingList::default();
+        list.copy_buffer(&2, 16, &1, 8, 64);
+        list.buffer_barrier(&2, BufferState::CopyDest, BufferState::CopySource);
+        list.uav_barrier();
+        list.copy_whole_buffer(&3, &2);
+        list.buffer_barriers(
+            &[
+                (&2, BufferState::CopySource, BufferState::Common),
+                (&3, BufferState::CopyDest, BufferState::IndirectArgument),
+            ],
+            true,
+        );
+        list.close();
+
+        assert_eq!(
+            &*list.ops.borrow(),
+            &[
+                Op::CopyBuffer {
+                    dst: 2,
+                    dst_offset: 16,
+                    src: 1,
+                    src_offset: 8,
+                    bytes: 64,
+                },
+                Op::BufferBarriers {
+                    transitions: vec![(2, BufferState::CopyDest, BufferState::CopySource)],
+                    with_uav: false,
+                },
+                Op::UavBarrier,
+                Op::CopyWhole { dst: 3, src: 2 },
+                Op::BufferBarriers {
+                    transitions: vec![
+                        (2, BufferState::CopySource, BufferState::Common),
+                        (3, BufferState::CopyDest, BufferState::IndirectArgument),
+                    ],
+                    with_uav: true,
+                },
+                Op::Close,
+            ]
+        );
+    }
+
+    #[test]
+    fn host_textures_records_copies_and_barriers() {
+        let list = RecordingList::default();
+        let footprint = TextureFootprint {
+            offset: 512,
+            format: 28,
+            width: 8,
+            height: 4,
+            depth: 1,
+            row_pitch: 256,
+        };
+        let box_rows = TextureBox {
+            left: 0,
+            top: 2,
+            front: 0,
+            right: 8,
+            bottom: 4,
+            back: 1,
+        };
+
+        list.texture_barrier(&10, TextureState::COMMON, TextureState::COPY_DEST);
+        list.copy_texture_region(
+            &TextureCopyLocation::Subresource {
+                resource: &10,
+                index: 1,
+            },
+            0,
+            2,
+            0,
+            &TextureCopyLocation::PlacedFootprint {
+                resource: &20,
+                footprint,
+            },
+            Some(&box_rows),
+        );
+        list.texture_barriers(&[
+            (&10, TextureState::COPY_DEST, TextureState::COPY_SOURCE),
+            (&11, TextureState::COMMON, TextureState::COPY_DEST),
+        ]);
+        list.copy_texture_resource(&11, &10);
+        list.texture_barrier(&11, TextureState::COPY_DEST, TextureState::SHADER_RESOURCE);
+
+        assert_eq!(
+            &*list.ops.borrow(),
+            &[
+                Op::TextureBarriers(vec![(10, TextureState::COMMON, TextureState::COPY_DEST)]),
+                Op::CopyTextureRegion {
+                    dst: RecordedLocation::Subresource {
+                        resource: 10,
+                        index: 1,
+                    },
+                    at: [0, 2, 0],
+                    src: RecordedLocation::PlacedFootprint {
+                        resource: 20,
+                        footprint,
+                    },
+                    src_box: Some(box_rows),
+                },
+                Op::TextureBarriers(vec![
+                    (10, TextureState::COPY_DEST, TextureState::COPY_SOURCE),
+                    (11, TextureState::COMMON, TextureState::COPY_DEST),
+                ]),
+                Op::CopyTextureResource { dst: 11, src: 10 },
+                Op::TextureBarriers(vec![(
+                    11,
+                    TextureState::COPY_DEST,
+                    TextureState::SHADER_RESOURCE,
+                )]),
+            ]
+        );
+    }
+
+    #[test]
+    fn host_render_targets_records_targets_and_clears() {
+        let list = RecordingList::default();
+        let rect = ClearRect {
+            left: 4,
+            top: 8,
+            right: 20,
+            bottom: 24,
+        };
+
+        list.set_render_targets(&[100, 101], Some(&200));
+        list.clear_render_target_view(&100, [0.25, 0.5, 0.75, 1.0], &[rect]);
+        list.clear_depth_stencil_view(&200, 3, 0.75, 0x11, &[]);
+        list.clear_unordered_access_view_float(&0x4000, &300, &7, [1.0, 2.0, 3.0, 4.0], &[]);
+        list.clear_unordered_access_view_uint(&0x5000, &301, &8, [1, 2, 3, 4], &[rect]);
+
+        assert_eq!(
+            &*list.ops.borrow(),
+            &[
+                Op::SetRenderTargets(vec![100, 101], Some(200)),
+                Op::ClearRtv(100, [0.25, 0.5, 0.75, 1.0], vec![rect]),
+                Op::ClearDsv(200, 3, 0.75, 0x11, vec![]),
+                Op::ClearUavFloat(0x4000, 300, 7, [1.0, 2.0, 3.0, 4.0], vec![]),
+                Op::ClearUavUint(0x5000, 301, 8, [1, 2, 3, 4], vec![rect]),
+            ]
+        );
+    }
+
+    #[test]
+    fn host_graphics_records_state_bindings_and_draws() {
+        let list = RecordingList::default();
+        let viewport = Viewport {
+            top_left_x: 0.0,
+            top_left_y: 0.0,
+            width: 1280.0,
+            height: 720.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let scissor = HostRect {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 720,
+        };
+        let vb = VertexBufferView {
+            gpu_address: 0x1000_0000,
+            size_bytes: 256,
+            stride_bytes: 16,
+        };
+        let ib = IndexBufferView {
+            gpu_address: 0x2000_0000,
+            size_bytes: 64,
+            format: 42,
+        };
+
+        list.set_primitive_topology(4);
+        list.set_viewports(&[viewport]);
+        list.set_scissor_rects(&[scissor]);
+        list.set_blend_factor(Some([0.25, 0.5, 0.75, 1.0]));
+        list.set_stencil_ref(7);
+        list.set_depth_bounds(0.1, 0.9);
+        list.set_vertex_buffers(0, &[vb]);
+        list.set_index_buffer(Some(&ib));
+        list.draw_instanced(3, 1, 0, 0);
+        list.draw_indexed_instanced(6, 2, 0, -1, 0);
+        assert!(list.dispatch_mesh(4, 1, 1));
+
+        assert_eq!(
+            &*list.ops.borrow(),
+            &[
+                Op::SetPrimitiveTopology(4),
+                Op::SetViewports(vec![viewport]),
+                Op::SetScissorRects(vec![scissor]),
+                Op::SetBlendFactor(Some([0.25, 0.5, 0.75, 1.0])),
+                Op::SetStencilRef(7),
+                Op::SetDepthBounds(0.1, 0.9),
+                Op::SetVertexBuffers(0, vec![vb]),
+                Op::SetIndexBuffer(Some(ib)),
+                Op::DrawInstanced(3, 1, 0, 0),
+                Op::DrawIndexedInstanced(6, 2, 0, -1, 0),
+                Op::DispatchMesh(4, 1, 1),
+            ]
+        );
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum ComputeOp {
+        RootSig(u32),
+        Pso(u32),
+        Constants { slot: u32, words: Vec<u32>, offset: u32 },
+        Cbv { slot: u32, gpu: u64 },
+        Srv { slot: u32, gpu: u64 },
+        Uav { slot: u32, gpu: u64 },
+        Dispatch(u32, u32, u32),
+    }
+
+    #[derive(Default)]
+    struct RecordingCompute {
+        ops: RefCell<Vec<ComputeOp>>,
+    }
+
+    impl HostCompute for RecordingCompute {
+        type RootSignature = u32;
+        type PipelineState = u32;
+
+        fn set_compute_root_signature(&self, root: &u32) {
+            self.ops.borrow_mut().push(ComputeOp::RootSig(*root));
+        }
+
+        fn set_pipeline_state(&self, pipeline: &u32) {
+            self.ops.borrow_mut().push(ComputeOp::Pso(*pipeline));
+        }
+
+        fn set_compute_constants(&self, slot: u32, words: &[u32], offset: u32) {
+            self.ops.borrow_mut().push(ComputeOp::Constants {
+                slot,
+                words: words.to_vec(),
+                offset,
+            });
+        }
+
+        fn set_compute_cbv(&self, slot: u32, gpu_address: u64) {
+            self.ops.borrow_mut().push(ComputeOp::Cbv {
+                slot,
+                gpu: gpu_address,
+            });
+        }
+
+        fn set_compute_srv(&self, slot: u32, gpu_address: u64) {
+            self.ops.borrow_mut().push(ComputeOp::Srv {
+                slot,
+                gpu: gpu_address,
+            });
+        }
+
+        fn set_compute_uav(&self, slot: u32, gpu_address: u64) {
+            self.ops.borrow_mut().push(ComputeOp::Uav {
+                slot,
+                gpu: gpu_address,
+            });
+        }
+
+        fn dispatch(&self, x: u32, y: u32, z: u32) {
+            self.ops.borrow_mut().push(ComputeOp::Dispatch(x, y, z));
+        }
+    }
+
+    #[test]
+    fn host_compute_records_bindings_and_dispatch() {
+        let list = RecordingCompute::default();
+        list.set_compute_root_signature(&7);
+        list.set_pipeline_state(&11);
+        list.set_compute_constants(0, &[1, 2], 0);
+        list.set_compute_constant(0, 64, 2);
+        list.set_compute_cbv(1, 0x1000);
+        list.set_compute_srv(2, 0x2000);
+        list.set_compute_uav(3, 0x3000);
+        list.dispatch(4, 2, 1);
+
+        assert_eq!(
+            &*list.ops.borrow(),
+            &[
+                ComputeOp::RootSig(7),
+                ComputeOp::Pso(11),
+                ComputeOp::Constants {
+                    slot: 0,
+                    words: vec![1, 2],
+                    offset: 0,
+                },
+                ComputeOp::Constants {
+                    slot: 0,
+                    words: vec![64],
+                    offset: 2,
+                },
+                ComputeOp::Cbv { slot: 1, gpu: 0x1000 },
+                ComputeOp::Srv { slot: 2, gpu: 0x2000 },
+                ComputeOp::Uav { slot: 3, gpu: 0x3000 },
+                ComputeOp::Dispatch(4, 2, 1),
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod pipeline_tests {
+    use super::HostPipelines;
+    use std::sync::Mutex;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Op {
+        CreateRootSignature(Vec<u8>),
+        CreateComputePipeline { root: usize, bytecode: Vec<u8> },
+    }
+
+    #[derive(Default)]
+    struct MockHost {
+        ops: Mutex<Vec<Op>>,
+    }
+
+    impl HostPipelines for MockHost {
+        type RootSignature = usize;
+        type PipelineState = usize;
+        type PipelineError = ();
+
+        fn create_root_signature(&self, blob: &[u8]) -> Result<usize, ()> {
+            self.ops
+                .lock()
+                .unwrap()
+                .push(Op::CreateRootSignature(blob.to_vec()));
+            Ok(blob.len())
+        }
+
+        fn create_compute_pipeline(&self, root: &usize, bytecode: &[u8]) -> Result<usize, ()> {
+            self.ops.lock().unwrap().push(Op::CreateComputePipeline {
+                root: *root,
+                bytecode: bytecode.to_vec(),
+            });
+            Ok(*root + bytecode.len())
+        }
+    }
+
+    #[test]
+    fn host_pipelines_records_root_and_compute_creation() {
+        let host = MockHost::default();
+        let root = host.create_root_signature(&[1, 2, 3, 4]).unwrap();
+        let pso = host.create_compute_pipeline(&root, &[9, 8, 7]).unwrap();
+
+        assert_eq!(root, 4);
+        assert_eq!(pso, 7);
+        assert_eq!(
+            &*host.ops.lock().unwrap(),
+            &[
+                Op::CreateRootSignature(vec![1, 2, 3, 4]),
+                Op::CreateComputePipeline {
+                    root: 4,
+                    bytecode: vec![9, 8, 7],
+                },
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod present_tests {
+    use super::HostPresent;
+    use std::sync::Mutex;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Presented {
+        texture: u32,
+        state: u32,
+        overlay: Option<(u32, u32)>,
+        frame: u64,
+    }
+
+    #[derive(Default)]
+    struct MockHost {
+        calls: Mutex<Vec<Presented>>,
+    }
+
+    impl HostPresent for MockHost {
+        type Texture = u32;
+
+        fn present(
+            &self,
+            texture: &u32,
+            state: u32,
+            overlay: Option<(&u32, u32)>,
+            frame: u64,
+        ) -> Option<bool> {
+            self.calls.lock().unwrap().push(Presented {
+                texture: *texture,
+                state,
+                overlay: overlay.map(|(o, s)| (*o, s)),
+                frame,
+            });
+            Some(overlay.is_none())
+        }
+    }
+
+    #[test]
+    fn host_present_records_frame_and_overlay() {
+        let host = MockHost::default();
+        assert_eq!(host.present(&10, 0x800, None, 1), Some(true));
+        assert_eq!(host.present(&10, 0x800, Some((&11, 0x40)), 2), Some(false));
+
+        assert_eq!(
+            &*host.calls.lock().unwrap(),
+            &[
+                Presented {
+                    texture: 10,
+                    state: 0x800,
+                    overlay: None,
+                    frame: 1,
+                },
+                Presented {
+                    texture: 10,
+                    state: 0x800,
+                    overlay: Some((11, 0x40)),
+                    frame: 2,
+                },
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod backend_switch_tests {
+    use super::{BackendKind, HostBackend};
+    use std::ffi::OsStr;
+
+    struct DummyHost(BackendKind);
+
+    impl HostBackend for DummyHost {
+        fn kind(&self) -> BackendKind {
+            self.0
+        }
+    }
+
+    #[test]
+    fn backend_kind_defaults_and_parses_env_values() {
+        assert_eq!(BackendKind::default(), BackendKind::D3D12);
+        assert_eq!(BackendKind::parse_os(None), BackendKind::D3D12);
+        assert_eq!(BackendKind::parse_os(Some(OsStr::new(""))), BackendKind::D3D12);
+        assert_eq!(BackendKind::parse_os(Some(OsStr::new("  d3d12  "))), BackendKind::D3D12);
+        assert_eq!(BackendKind::parse_os(Some(OsStr::new("D3D"))), BackendKind::D3D12);
+        assert_eq!(BackendKind::parse_os(Some(OsStr::new("metal"))), BackendKind::Metal);
+        assert_eq!(BackendKind::parse_os(Some(OsStr::new("  MTL "))), BackendKind::Metal);
+        assert_eq!(BackendKind::parse_os(Some(OsStr::new("vulkan"))), BackendKind::D3D12);
+
+        assert_eq!(DummyHost(BackendKind::D3D12).name(), "d3d12");
+        assert_eq!(DummyHost(BackendKind::Metal).name(), "metal");
+    }
 }

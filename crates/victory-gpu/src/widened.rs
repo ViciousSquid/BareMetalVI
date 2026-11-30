@@ -11,9 +11,9 @@ use std::sync::{Arc, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{Interface, s};
 
-use crate::backend::HostMemory;
+use crate::backend::{BufferState, HostCommands, HostCompute, HostMemory};
 use crate::compute::{Param, pipeline};
-use crate::host::{HostList, transition, uav_barrier};
+use crate::host::HostList;
 use crate::shadow::{Shadow, Widened};
 
 const SOURCE: &str = r#"
@@ -355,10 +355,7 @@ pub(crate) fn sync(
             }
         }
     }
-    // SAFETY: an open list and the widened buffers the copies just wrote.
-    unsafe {
-        list.list.ResourceBarrier(&[uav_barrier()]);
-    }
+    list.uav_barrier();
     list.widen_end_all(&buffers);
     list.need_rebind();
     Some(keys)
@@ -435,18 +432,12 @@ fn record(
     while done < count as usize {
         let n = (count as usize - done).min(MAX_ELEMENTS) as u32;
         let constants = [first + done as u32, n, view.w, 0];
-        // SAFETY: an open list, our pipeline and live buffers. The caller
-        // checked that the source range starts inside the writer shadow.
-        unsafe {
-            list.list.SetComputeRootSignature(&copier.root);
-            list.list.SetPipelineState(&copier.pso);
-            list.list
-                .SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-            list.list
-                .SetComputeRootShaderResourceView(1, shadow.gpu(view.start));
-            list.list.SetComputeRootUnorderedAccessView(2, destination);
-            list.list.Dispatch(n.div_ceil(64), 1, 1);
-        }
+        list.set_compute_root_signature(&copier.root);
+        list.set_pipeline_state(&copier.pso);
+        list.set_compute_constants(0, &constants, 0);
+        list.set_compute_srv(1, shadow.gpu(view.start));
+        list.set_compute_uav(2, destination);
+        list.dispatch(n.div_ceil(64), 1, 1);
         done += n as usize;
     }
     #[cfg(feature = "diagnostics")]
@@ -474,47 +465,31 @@ fn patch(list: &HostList, copier: &Copier, view: &Widened, prepared: Prepared) {
             sources.push(buffer);
         }
     }
-    let moved = |before, after| -> Vec<D3D12_RESOURCE_BARRIER> {
-        sources
-            .iter()
-            .map(|b| transition(b, before, after))
-            .collect()
-    };
-    // SAFETY: an open list and live buffers, in the state shaders wrote them.
-    unsafe {
-        list.list.ResourceBarrier(&moved(
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_COPY_SOURCE,
-        ));
-    }
+    let to_copy: smallvec::SmallVec<[(&ID3D12Resource, BufferState, BufferState); 8]> = sources
+        .iter()
+        .map(|&b| (b, BufferState::UnorderedAccess, BufferState::CopySource))
+        .collect();
+    list.buffer_barriers(&to_copy, false);
     for segment in &prepared.segments {
         list.keep_shadow(&segment.shadow);
-        // SAFETY: an open list and live buffers; the source range is inside
-        // the shadow and the destination inside the staging buffer.
-        unsafe {
-            list.list.CopyBufferRegion(
-                &prepared.patches,
-                u64::from(segment.staging),
-                &segment.shadow.buffer,
-                segment.copy_offset,
-                u64::from(segment.copy_len),
-            );
-        }
-    }
-    // SAFETY: an open list, the staging buffer the copies just wrote, and
-    // the sources back for later shaders' unordered accesses.
-    unsafe {
-        let mut barriers = moved(
-            D3D12_RESOURCE_STATE_COPY_SOURCE,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        );
-        barriers.push(transition(
+        list.copy_buffer(
             &prepared.patches,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
-        ));
-        list.list.ResourceBarrier(&barriers);
+            u64::from(segment.staging),
+            &segment.shadow.buffer,
+            segment.copy_offset,
+            u64::from(segment.copy_len),
+        );
     }
+    let mut barriers: smallvec::SmallVec<[(&ID3D12Resource, BufferState, BufferState); 8]> = sources
+        .iter()
+        .map(|&b| (b, BufferState::CopySource, BufferState::UnorderedAccess))
+        .collect();
+    barriers.push((
+        &prepared.patches,
+        BufferState::CopyDest,
+        BufferState::ShaderRead,
+    ));
+    list.buffer_barriers(&barriers, false);
     // SAFETY: live buffers.
     let (destination, patches, metadata) = unsafe {
         (
@@ -531,20 +506,14 @@ fn patch(list: &HostList, copier: &Copier, view: &Widened, prepared: Prepared) {
     while (first as usize) < count {
         let n = (count - first as usize).min(MAX_ELEMENTS) as u32;
         let constants = [first, n, segments, view.w];
-        // SAFETY: an open list, our pipeline and live buffers. Each thread
-        // rebuilds one element from the origin and the ordered patch stream.
-        unsafe {
-            list.list.SetComputeRootSignature(&copier.root);
-            list.list.SetPipelineState(&copier.patch);
-            list.list
-                .SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-            list.list
-                .SetComputeRootShaderResourceView(1, origin.gpu(view.start));
-            list.list.SetComputeRootUnorderedAccessView(2, destination);
-            list.list.SetComputeRootShaderResourceView(3, patches);
-            list.list.SetComputeRootShaderResourceView(4, metadata);
-            list.list.Dispatch(n.div_ceil(64), 1, 1);
-        }
+        list.set_compute_root_signature(&copier.root);
+        list.set_pipeline_state(&copier.patch);
+        list.set_compute_constants(0, &constants, 0);
+        list.set_compute_srv(1, origin.gpu(view.start));
+        list.set_compute_uav(2, destination);
+        list.set_compute_srv(3, patches);
+        list.set_compute_srv(4, metadata);
+        list.dispatch(n.div_ceil(64), 1, 1);
         first += n;
     }
     #[cfg(feature = "diagnostics")]
