@@ -1,9 +1,9 @@
 # VIctory macOS — Rosetta runtime findings
 
-**Updated:** 2026-11-30 (section 13 added; sections 1–12 describe runs up to 2026-11-28)  
+**Updated:** 2026-11-30 (section 14 added: first runs on the merged tree, Series S; sections 1–12 describe runs up to 2026-11-28)  
 **Platform:** Apple M5 MacBook Air, 24 GB unified memory, macOS Tahoe  
 **Game build:** 1.0.2.1  
-**Game executable SHA-256:** \`b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93\`  
+**Game executable BLAKE3 (VIctory's build hash; not SHA-256):** \`b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93\`  
 **Investigation source revision:** \`87917243b0560571e9ff8ab39479031cc5e4b70c\` (\`8791724\`)  
 
 ----
@@ -53,7 +53,7 @@ After both lists were active, the observed process progressed into actual render
 The tested executable was identified as:
 
 - **Game build:** Series 1.0.2.1
-- **SHA-256:** \`b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93\`
+- **BLAKE3** (labelled SHA-256 before 2026-11-30; the file's SHA-256 is `e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993`): \`b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93\`
 - **Main image base in the captured runs:** \`0x6fffed550000\`
 - **Preferred image base:** \`0x140000000\`
 - **CLWB handling:** eight loops were made NOPs.
@@ -315,7 +315,7 @@ The frame-time categories are instrumented separately and should not be added to
 
 ### Established by supplied logs and generated artifacts
 
-- The tested executable is Series 1.0.2.1 with the SHA-256 recorded above.
+- The tested executable is Series 1.0.2.1 with the BLAKE3 hash recorded above.
 - Fault tracking was off in the original baseline and on in the successful patched run.
 - The original tracking-enabled exceptions included unaligned 256-bit stores in the main executable.
 - A further recurring fault was attributed to \`xboxbvhbuilder.dll\` at RVA \`0x14b2f\`.
@@ -508,3 +508,77 @@ The fork's `main` was merged with upstream `main` (235 commits, no conflicts) an
 - Section 10, item 6 ("avoid premature tuning"): still stands. The 13.2 reset is an example of what an unmeasured switch change can cost.
 - "Investigation source revision" at the top of this file refers to the runs of sections 1–12. The 13.1 run was on fork commit `b7ee975` plus the temporary coverage line.
 
+
+---
+
+## 14. Merged tree, Series S profile — 2026-11-30 (afternoon)
+
+The first runs on the merged tree (fork `main` = `6e03b93`, release build), all with `--console series-s` at `VICTORY_OUTPUT=1280x720`. The run script is [FINDINGS/scripts/bench.sh](scripts/bench.sh); logs are under the checkout's git-ignored `target/runs/`.
+
+### 14.1. Setup on the merged tree
+
+- Run from the worktree `claude/victory-game-optimization-cbfbbf`. Its `target/` was seeded with APFS clones (`cp -c`, no extra disk) of the main checkout's Wine, deps and `wineprefix-play` (with the warm caches of the pre-merge runs), then `setup.sh` was run. The main checkout itself was not changed and is still at pre-merge `b7ee975`.
+- Wine had to be rebuilt: the merge added `tools/macos/patches/winemac-fullscreen-mask-origin.patch` to the two existing patches (`ntdll-skip-host-mappings`, `wineserver-view-tree`). D3DMetal is 4.0b3 from `Game_Porting_Toolkit_4.0_beta_3.dmg`.
+- CrossOver Preview (27.0.0, `cxpreview-20261111-rc1`) is installed on this Mac. It is not usable in place of VIctory's Wine: it ships the same D3DMetal 4.0b3, lacks the VIctory Wine patches, and CodeWeavers has published no 27.x source to patch (the source URLs return 404).
+- `setup.sh` printed `wine: failed to start L"C:\\windows\\syswow64\\rundll32.exe": c0000135`; VIctory built and ran regardless.
+
+### 14.2. Corrections
+
+- **The recorded executable hash is BLAKE3, not SHA-256.** `b99f876b…` is `blake3::hash` of the file (`crates/victory-loader/src/prepare.rs:115`, compared at `apps/victory/src/run.rs:106`). The file's SHA-256 is `e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993`. Labels in this file and HANDOFF.md are corrected.
+- **Upstream now makes the wide-store lists itself.** With `VICTORY_FAULT_TRACKING=1`, `tools/macos/victory.sh run` lists every cached image into `<cache>/wide/` unless `VICTORY_PATCH_WIDE` or `VICTORY_PATCH_WIDE_DIR` is set. Generated here with `cargo xtask wide-stores --cache <cache>`, the main-image and `xboxbvhbuilder.dll` lists are byte-identical (sorted) to `runtime-patches/`. The generated set also covers images `runtime-patches/` does not:
+
+| Image | DLL | Sites |
+|---|---|---:|
+| `45d7eba75627fecc` | `libhttpclient.gdk.dll` | 326 |
+| `cb71456919aada87` | `bink2scarlett.dll` | 58 |
+| `f44b2f3a6ef11c20` | `amd_fidelityfx_upscaler_xbox.dll` (loaded only with Series S) | 213 |
+
+  So setting `VICTORY_PATCH_WIDE_DIR=runtime-patches/victory-wide-dlls` now leaves three DLLs unpatched. The run script leaves both variables unset for both configurations.
+
+### 14.3. Series S: black 3D at 1280x720 unless `VICTORY_UPSCALER=6`
+
+With the Series S profile at 1280x720 the title logs:
+
+~~~text
+FSR_API_DEBUG_ERROR: Shipping FSR4 configuration mismatch: maxUpscaleSize must be 1920x1080; received 1280x720.
+~~~
+
+- The game then drew 3,000–5,500 draws a frame while the window showed only the UI plane (credits over black). Series S presents two planes (scene at the output size, UI at 3840x2160; `docs/macos.md`); the scene plane stayed black.
+- It did not crash: the merged tree clamps the upscaler's divide by zero (`resolution: patched … div-by-zero clamp`), where older builds crashed about a minute later (README #619).
+- `VICTORY_UPSCALER=6` (the title's own upscaler) fixed it: no FSR4 error, and 3D frames through the intro to player control. Every Series S report in upstream's README uses it.
+- Series X does not go through FSR4 here, which is why the earlier Series X runs showed 3D.
+
+### 14.4. Bench harness notes for attended runs
+
+- `VICTORY_KEYS` and `VICTORY_INPUT_REPLAY` were not used: the intro must be started by hand, and the replay replaces all keyboard and pad input once the world latches (`gameinput_script.rs`).
+- A draw-count warm-up (`VICTORY_BENCH_WARM_DRAWS=1500`, `VICTORY_BENCH_WARMUP=300`) does not work on Series S: the credits sequence already draws 3,000–6,000 a frame, so run 1 measured and exited about 25 s into the 3D cutscene. Runs now have no automatic exit; the user reports reaching the playable area, the log is marked (`FINDINGS/scripts/mark.sh`) and a 3-minute window of frame-rate lines is read.
+
+### 14.5. Runs so far
+
+All three are warm-up runs with switch set A (`VICTORY_SET=24gb`). None is a baseline measurement.
+
+| Run | Start (UTC) | What happened |
+|---|---|---|
+| 1 `warmup-seriess` | 13:30 | 2,785 shaders translated (0 from cache: the merge changed the translator). FSR4 error; credits but no 3D. Bench exited early (14.4). |
+| 1b `warmup2-seriess` | 13:36 | Shader cache warm (2,803 cached, 9 new). Same FSR4 error and black scene. Ended by hand. |
+| 1c `warmup3-seriess-up6` | 13:41 | `VICTORY_UPSCALER=6`. 3D frames, intro, player control. 112 shaders still translated fresh inside the measured window. Ended by hand at 13:55. |
+
+Every run: fault tracking on, 1,234 masked stores, 117,413 main-image wide stores and every DLL list applied with 0 refused, no `rosetta error:` line. 16 compute shaders do not translate (lane-mask, first-lane and resource-waterfall cases), the same in every run.
+
+**Run 1c, player control (marked 13:51:05–13:54:19 UTC):**
+
+| Measure | Window (22 reports, world-report.sh) | After the "prologue" title card (7 reports, 13:53:43–13:54:18) |
+|---|---:|---:|
+| Frame time, median | 408 ms (2.5 fps) | 412 ms (2.4 fps); range 318–438 |
+| Preparing | 132 ms | 133 ms |
+| On the GPU (submission to landing) | 147 ms | 172 ms |
+| Copying back | 46 ms | 45 ms |
+| Draws per frame | 3,168 | 4,462 |
+
+- The user saw about 1 fps at times. Three reports held single very long frames (5.5 s, 2.7 s, 2.2 s) while preparing + GPU + copy-back stayed near 400 ms; with 112 shaders translated in the window, these are most likely shader/pipeline compilation stalls. Not yet confirmed.
+- Host copies of title memory were given up and made again under memory pressure throughout (about 1,480 remade by the end of run 1), although `memory_pressure` reported 69 % free system memory during 1c. The `24gb` set gives up host textures below 20 % free.
+- For context only (different Mac, profile and day): upstream's M5 Air 16 GB, Series X, warm, in the prologue cell: 331 ms, GPU 174, preparing 104, copy-back 38, 4,857 draws (`docs/m5-air.md`). The GPU part here is about the same; preparing is about 30 ms higher.
+
+### 14.6. Next
+
+The measured round: A (`24gb`) and B (pre-merge switches: fault tracking, masked stores, `VICTORY_FLIGHT1=1`), both with Series S and `VICTORY_UPSCALER=6`, in the order A B B A, from a Mac idle for 20–30 minutes. B also tests `VICTORY_FLIGHT1` (prepare the next flight while the GPU runs the last) against the `24gb` set's `VICTORY_ASYNC_SUBMIT`.

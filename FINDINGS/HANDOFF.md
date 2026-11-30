@@ -14,8 +14,10 @@ The diagnostics are now grouped under FINDINGS/. The root-level results.txt, res
 
 ## Current execution status
 
-- Tested game build: 1.0.2.1. All runs to date were on pre-merge code (see "Repository state" below).
-- Tested executable SHA-256: b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93.
+- Tested game build: 1.0.2.1. Runs up to the morning of 2026-11-30 were on pre-merge code. From the afternoon of 2026-11-30 the game runs on the merged tree with the **Series S** profile; see finding.md section 14 for those runs.
+- **Series S needs `VICTORY_UPSCALER=6` at 1280x720.** Without it FSR4 refuses the size and the 3D scene stays black behind the credits (finding.md 14.3).
+- **Game runs are attended.** The user starts the unskippable intro by hand and must be at the Mac for every run; prepare a run, then ask before starting it. Use [FINDINGS/scripts/bench.sh](scripts/bench.sh) and [mark.sh](scripts/mark.sh).
+- Tested executable BLAKE3 hash (what VIctory checks, `apps/victory/src/run.rs`; earlier versions of this file called it SHA-256): b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93.
 - Platform: Apple M5 MacBook Air with 24 GB unified memory, macOS Tahoe.
 - The user reported visible rendered frames at approximately 4 FPS after enabling fault tracking and applying generated wide-store manifests to both the main image and xboxbvhbuilder.dll.
 - The current investigation phase is performance profiling and repeatability, not speculative addition of individual Rosetta fault addresses.
@@ -25,8 +27,10 @@ The diagnostics are now grouped under FINDINGS/. The root-level results.txt, res
 - The fork's `main` was merged with upstream `pragyaangaur/VIctory-macOS:main` (235 commits) and pushed as merge commit `d55ca7d`. The merge had no conflicts. The fork is 0 commits behind upstream and differs from it only in `FINDINGS/`, `Launch.sh`, `args.txt`, `docs/updating-macos.md` and the two manifests under `runtime-patches/`.
 - The `patch/runtime-patch-data` branch was not changed. It is one commit on an older base, and both of its manifests are already in `main` byte for byte.
 - The merged tree builds for `x86_64-pc-windows-gnullvm`. `tools/macos/test-wine.sh -p victory-gpu --lib -- --skip tiled_tests` gave 854 passed, 1 failed, 45 ignored. The failure, `bindless::tests::worker_width::heap_worker_limits_ready_backing_width_and_resumes_after_drain`, passed three times out of three when run alone, so it appears load-dependent. Its cause has not been investigated.
-- `setup.sh` has not been re-run since the merge. Upstream added a `victory-metal` crate and an optional winemetal install step (`VICTORY_WINEMETAL=1`); neither has been installed or exercised here.
-- The game has **not** been run on the merged tree. Every measurement in this file and in `finding.md` was taken on pre-merge code.
+- `setup.sh` was re-run on the merged tree in the worktree `claude/victory-game-optimization-cbfbbf` (Wine rebuilt for the new fullscreen-mask patch). The main checkout is still at pre-merge `b7ee975` with its own pre-merge build. Upstream's `victory-metal` crate and the optional winemetal step (`VICTORY_WINEMETAL=1`) have not been installed or exercised.
+- The game has been run on the merged tree (three warm-up runs, finding.md 14.5); no controlled baseline exists yet. Measurements in the sections below this one are pre-merge.
+- Upstream generates the wide-store lists itself into `<cache>/wide/`. They match `runtime-patches/` for the main image and `xboxbvhbuilder.dll`, and add `libhttpclient.gdk.dll`, `bink2scarlett.dll` and the Series S upscaler, so leave `VICTORY_PATCH_WIDE`/`VICTORY_PATCH_WIDE_DIR` unset (finding.md 14.2).
+- Upstream has its own M5 Air (16 GB) study, `docs/m5-air.md`: warm prologue cell at 331 ms (Series X), GPU, preparing and copy-back running one after another, and the CPU side not the limit (56 ms a frame with draws left out). Read it before choosing an optimisation.
 
 ### What upstream now contains
 
@@ -119,8 +123,8 @@ The user's DiagnosticReports search returned no matching compiler crash report, 
 
 ## Next tasks, in order
 
-0. **Re-establish everything on the merged tree first.** Re-run `setup.sh`, confirm the patch counts and zero refusals at start-up, and treat the 2026-11-30 figures above as pre-merge only. Keep `VICTORY_PHYSICAL_TILES` off (see the warning above).
-1. **Establish a reproducible baseline.** Use the same executable hash, patch manifests, launch settings, scene and fixed observation interval. Record rendered FPS and frame-time samples, not just simulation TPS.
+0. ~~Re-establish everything on the merged tree first.~~ Done 2026-11-30 (finding.md 14.1, 14.5): setup re-run, patch counts and zero refusals confirmed, shader cache warmed for Series S. Keep `VICTORY_PHYSICAL_TILES` off (see the warning above).
+1. **Establish a reproducible baseline.** In progress: the measured round A (`VICTORY_SET=24gb`) / B (pre-merge switches with `VICTORY_FLIGHT1=1`), Series S, `VICTORY_UPSCALER=6`, order A B B A from a Mac idle 20–30 minutes, 3-minute marked windows in the prologue, read with `tools/perf/world-report.sh`.
 2. **Synchronise the measurements.** Capture the VIctory log, process CPU/RSS, full powermetrics output and a useful process profile over the same interval. Record start/end timestamps and PIDs.
 3. **Test cold versus warm pipeline compilation.** Run once with the existing cache state, then repeat the same scene with the cache retained. Compare MTLCompilerService CPU time, pipeline creation counters, GPU residency and FPS. Do not delete caches as part of the comparison.
 4. **Identify actual Wine CPU hotspots.** The previous macOS sample excerpt is not sufficient. Capture a full profile or use Instruments/targeted runtime markers if Rosetta/Wine stack unwinding hides the real functions.
@@ -130,8 +134,8 @@ The user's DiagnosticReports search returned no matching compiler crash report, 
 ## Do not regress the known-good configuration
 
 - Keep fault tracking enabled for the tested compatibility path.
-- Keep both generated wide-store manifests available and verify their runtime patched/refused counts on every test run.
-- Preserve the tested executable SHA-256 and patch configuration during performance comparisons.
+- Verify the wide-store patched/refused counts of the executable and every title DLL on every test run, and that no "no list of this image" warning appears.
+- Preserve the tested executable hash and patch configuration during performance comparisons.
 - Do not add guessed fault RVAs or widen patching further without a reproducible fault and instruction/module attribution.
 - Do not describe the current evidence as proof that the game is GPU-bound, compiler-crashing, or memory-capacity-bound.
 - Do not describe the 2026-11-30 reset as proven to be caused by `VICTORY_PHYSICAL_TILES=1`; it is the leading suspect on timing alone.
