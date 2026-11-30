@@ -19,7 +19,13 @@ BAREMETAL_TRACE_FRAME_TIME=1): the per-frame `frame time:` lines. Prints
 medians of wall, the host lock held and its biggest parts, GPU execution
 (sum of Metal command-buffer GPU times), a frame's texture probe and prepare
 times (sync_probe is the worker thread's time under BAREMETAL_PROBES_ASYNC=1),
-command preparation, descriptor mirrors and draws.
+command preparation, descriptor mirrors and draws, then a line on the descriptor
+work alone (upstream #537): the time and count of table remirrors and of
+mirrors, tables scanned and skipped as clean, and the mirror cache's misses.
+With BAREMETAL_TRACE_DESCRIPTORS=1 a third line gives the window's
+`descriptor remirror` lines (one every 64 frames) as figures a frame: entries
+checked, mirrored again and why, and how those mirrors ended. The trace has a
+cost of its own: take frame times from a run without it.
 """
 import re
 import statistics as st
@@ -31,10 +37,16 @@ VICTORY = re.compile(
     r"\(([0-9.]+) preparing.*?; ([0-9.]+) on the GPU; ([0-9.]+) copying back.*?\), ([0-9]+) draws/frame"
 )
 FIELD = re.compile(r"(\w+)=([0-9.]+)")
+REMIRROR = re.compile(
+    r"descriptor remirror: (\d+) records changed of (\d+) checked over (\d+) frames \(\d+ a frame\), "
+    r"(\d+) submissions, most in one (\d+); why: (.*?); mirrors: (\d+) made, (\d+) put off, (\d+) failed; "
+    r"reads failed: (\d+);.*?past the shaders' bound: (\d+) tables, (\d+) entries checked, (\d+) mirror attempts"
+)
+WHY = re.compile(r"([a-z][a-z ]*?) (\d+)(?:, |$)")
 
 
 def window(path):
-    on, vic, bm, fresh, giveups = False, [], [], 0, 0
+    on, vic, bm, fresh, giveups, trace = False, [], [], 0, 0, []
     with open(path, errors="replace") as f:
         for line in f:
             line = ANSI.sub("", line)
@@ -49,6 +61,10 @@ def window(path):
                 fresh += 1
             if "given up under memory pressure" in line:
                 giveups += 1
+            m = REMIRROR.search(line)
+            if m:
+                trace.append(m.groups())
+                continue
             if "frame time: wall=" in line:
                 bm.append({k: float(v) for k, v in FIELD.findall(line.split("frame time:", 1)[1])})
                 continue
@@ -56,7 +72,7 @@ def window(path):
             if m:
                 t, _fps, ms, prep, gpu, back, draws = m.groups()
                 vic.append((t, float(ms), float(prep), float(gpu), float(back), int(draws)))
-    return vic, bm, fresh, giveups
+    return vic, bm, fresh, giveups, trace
 
 
 def med(rows, key):
@@ -65,7 +81,7 @@ def med(rows, key):
 
 
 for path in sys.argv[1:]:
-    vic, bm, fresh, giveups = window(path)
+    vic, bm, fresh, giveups, trace = window(path)
     name = path.rsplit("/", 1)[-1]
     if bm:
         walls = sorted(r["wall"] for r in bm)
@@ -79,6 +95,34 @@ for path in sys.argv[1:]:
             f"prep {med(bm, 'prep'):.0f}  mirrors {med(bm, 'mirrors'):.0f}  draws {med(bm, 'draws'):.0f}  "
             f"fresh shaders {fresh}"
         )
+        print(
+            f"  descriptors: remirror {med(bm, 'remirror'):.1f} ms ({med(bm, 'remirrors'):.0f} calls)  "
+            f"mirror {med(bm, 'mirror'):.1f} ms ({med(bm, 'mirrors'):.0f})  tables scanned {med(bm, 'table_scan'):.0f}, "
+            f"clean {med(bm, 'table_clean'):.0f}, entries skipped {med(bm, 'table_entries_skipped'):.0f}  "
+            f"cached {med(bm, 'mirror_cached'):.0f}  misses: uncacheable {med(bm, 'miss_uncacheable'):.0f}, "
+            f"stale {med(bm, 'miss_stale'):.0f}, cold {med(bm, 'miss_cold'):.0f}  submits {med(bm, 'submits'):.0f}"
+        )
+        if trace:
+            frames = sum(int(t[2]) for t in trace)
+            per = lambda n: n / max(frames, 1)
+            tot = lambda i: sum(int(t[i]) for t in trace)
+            why = {}
+            for t in trace:
+                for name, n in WHY.findall(t[5]):
+                    why[name] = why.get(name, 0) + int(n)
+            again = tot(0)
+            causes = ", ".join(
+                f"{name} {per(n):.0f} ({100 * n / max(again, 1):.1f}%)"
+                for name, n in sorted(why.items(), key=lambda kv: -kv[1])
+                if n
+            )
+            print(
+                f"  descriptor trace ({len(trace)} lines, {frames} frames), a frame: checked {per(tot(1)):.0f}  "
+                f"mirrored again {per(again):.0f}  why: {causes}  made {per(tot(6)):.0f}, put off {per(tot(7)):.0f}, "
+                f"failed {per(tot(8)):.0f}  reads failed {per(tot(9)):.0f}  submissions {per(tot(3)):.1f}, "
+                f"most in one {max(int(t[4]) for t in trace)}  past the shaders' bound: {tot(10)} tables, "
+                f"{tot(11)} entries, {tot(12)} attempts in the window"
+            )
     elif vic:
         m = lambda i: st.median(r[i] for r in vic)
         ms = sorted(r[1] for r in vic)

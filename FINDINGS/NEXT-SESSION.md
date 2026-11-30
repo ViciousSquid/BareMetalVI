@@ -2,7 +2,7 @@
 
 **Written:** 2026-11-30, end of session. Read this first, then [README.md](README.md) (the fork's full handoff and investigation log). VIctory-macOS's own history is in [`victory/FINDINGS/`](../victory/FINDINGS/).
 
-**Since 2026-11-30 the owner works with the BareMetalVI team: keep this private fork, but contribute everything back to https://github.com/BareMetalVI/BareMetalVI. Read [CONTRIBUTING-UPSTREAM.md](CONTRIBUTING-UPSTREAM.md) before any commit, PR or Discord post** (no AI attribution lines in commits or PRs; code via a GitHub fork named other than `BareMetalVI` and a draft PR to `dev`; test reports as PR comments and #test-reports forum posts using the channel template).
+**Since 2026-11-30 the owner works with the BareMetalVI team: keep this private fork, but contribute everything back to https://github.com/BareMetalVI/BareMetalVI. Read [CONTRIBUTING-UPSTREAM.md](CONTRIBUTING-UPSTREAM.md) before any commit, PR or Discord post** (no AI attribution lines in commits or PRs; code via a GitHub fork named other than `BareMetalVI` and a draft PR to `main` (upstream retired `dev` on 2026-11-30); test reports as PR comments and #test-reports forum posts using the channel template).
 
 ## The goal
 
@@ -12,7 +12,7 @@
 
 | What | Where |
 |---|---|
-| The one repository | **ViciousSquid/BareMetalVI** (private). Local clone `~/Developer/BareMetalVI`. Work on `main`; `dev` tracks `upstream/dev`. |
+| The one repository | **ViciousSquid/BareMetalVI** (private). Local clone `~/Developer/BareMetalVI`. Work on `main`. Upstream retired `dev` (their #604): follow `upstream/main`. |
 | Remotes | `origin` = ViciousSquid/BareMetalVI, `upstream` = BareMetalVI/BareMetalVI |
 | Layout | root = BareMetalVI (its own Cargo workspace); `victory/` = VIctory-macOS with full history (separate workspace); `victory-archive/*` branches = old VIctory branches |
 | `main` head at writing | `74e148b3` (upstream `dev` `b7854733` + PR #440 + fork findings, scripts and policy exceptions) |
@@ -59,6 +59,12 @@ Extra `BAREMETAL_*` variables in the environment pass through. Warm caches: a ru
 | Shirt dark with red/blue patches | **Fixed** by the same ambient light (it was missing indirect light). Component mapping ruled out: no `:map` in a traced frame. |
 | Window over-bright with speckle | **Open, main lead below.** |
 | Hair blotchy | Open (upstream #308). |
+
+## Current workstream: #537, descriptor writes (2026-11-30 late)
+
+The coordinator (Discord #dev-chat) gave the owner upstream issue #537: about 80k descriptor entries mirrored again a frame, `remirror` 43–56 ms and `mirror` 20–32 ms of a frame here. Claimed on the issue (https://github.com/BareMetalVI/BareMetalVI/issues/537#issuecomment-7291338020); buddybot89 had asked for it earlier and keeps #536. **Progress goes in the Discord #dev-logs thread "Task: CPU bottleneck"** (what you are on, before/after numbers, PR links), code as a draft PR against upstream `main` with `Refs #537`, opened at the first code commit (the PR fork `ViciousSquid/BareMetalVI-pr` does not exist yet: creating it needs the owner's yes).
+
+Work branch: `claude/cpu-bottleneck-descriptor-writes-20afd0` (`main` + upstream `main` `1d71c093`). Measure with `BAREMETAL_TRACE_DESCRIPTORS=1 FINDINGS/scripts/bench.sh <label>`; `window.sh` prints the descriptor figures. State and numbers: README's investigation log, "#537, descriptor writes".
 
 ## Speed lead: texture polling (2026-11-30 night)
 
