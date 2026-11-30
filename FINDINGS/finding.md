@@ -614,3 +614,74 @@ Switch set A = `VICTORY_SET=24gb`; B = fault tracking, masked stores and `VICTOR
 1. Take A as the base and test single switches against it, one per pair of runs (A, A+x, A+x, A), in particular `VICTORY_FLIGHT1=1` on top of A (B's lower copy-back) and `VICTORY_AMBIENT=1` (in upstream's `m5air-16gb` set, part of a 3.9 % gain there).
 2. Start rounds from a Mac idle for 20–30 minutes; this round showed a 13 % drift in 40 minutes.
 3. Keep the view untouched in the window (B2 showed +29 % draws and +25 % frame time from turning around).
+
+### 14.8. Why the copies cannot be tuned away on the D3DMetal path
+
+The console has unified memory: the title keeps its GPU data in its own address space and the console GPU reads it there. VIctory keeps host copies of that memory, tracks the title's writes with guarded pages and copies GPU writes back because its host is D3D12, and on macOS D3DMetal refuses `OpenExistingHeapFromAddress`, the call that would let a D3D12 heap sit over title memory (`crates/victory-gpu/src/alias.rs`). Metal itself can (`newBufferWithBytesNoCopy`; upstream's `crates/victory-metal/tests/no_copy.rs`). Every zero-copy route tried on the D3DMetal path so far has not paid off:
+
+| Attempt | Result | Source |
+|---|---|---|
+| `mach_vm_remap` buffer aliasing (default on ≥ 20 GiB) | 4.8 GB aliased, 0 % of the bytes submissions asked for read in place | 13.1 |
+| `VICTORY_ALIAS_BUFFERS=0` (in the `24gb` set) against aliasing on | the set with aliasing off was about 10 % faster and left more memory free | 14.6 (confounded with the set's other switches) |
+| `VICTORY_ALIAS_LOOSE=1` | 14 % slower on a 16 GB M5 Air | upstream `docs/m5-air.md` |
+| `zerocopy` set | no gain on a 32 GB M1 Max, more time copying | upstream `tools/macos/sets/zerocopy.txt` |
+| `VICTORY_PHYSICAL_TILES=1` | does not run on 16 GB (Metal's wired-memory limit); running when this Mac reset | upstream `docs/m5-air.md`, 13.2 |
+
+Run A1's frame (290 ms) by what a Metal host reading title memory in place would remove, from its flight and phase reports (medians of the window): refreshes 19 ms and copy-back 32 ms would go; the 119 ms the host GPU sits idle waiting for preparation would mostly go, because preparation waits for the last submission to land only to keep the shared copies consistent (`crates/victory-gpu/src/host/flight.rs`); heap sync 27 ms and list steps 22 ms would stay but could run while the GPU works; texture detiling would stay, as a GPU pass. The submit worker spent 138 ms a frame waiting for submissions to land and 91 ms preparing, so neither side is saturated: they take turns.
+
+BareMetalVI (github.com/BareMetalVI/BareMetalVI, GPL-3.0, a descendant of this code base with rewritten history, so no common commits) is built this way: its own process with no Wine, its own Metal backend through Apple's Metal Shader Converter, title memory wrapped zero-copy per physical-page pool, many submissions in flight, and an arm64 recompile of the title. Its README (30 November) gives about 4 fps in the world with Series S, `UPSCALER=6`, 1280x720, without naming the Mac; its other measurements are on an M5 Pro. It has not been measured on this Mac.
+
+
+BareMetalVI's own notes show where its frame went once the copies were gone: on an M5 Pro, Series S, its host held one central lock for about 157–231 ms a frame, much of it mirroring the roughly 94,000 descriptor entries the title writes a frame into Metal's form (its `docs/host-lock-*-pass.md`). VIctory does the same job as "heap sync" (27 ms a frame in A1). Descriptor translation is likely the next limit after copying, whichever code base is used.
+
+### 14.9. BareMetalVI on this Mac
+
+Cloned to a sibling folder of this checkout at `dev` `76c23fa6` and built with its `tools/macos/native-setup.sh` (Rust 1.98.1, `x86_64-apple-darwin`, release; Apple's Metal Shader Converter was already installed in `/usr/local`). Runs use [FINDINGS/scripts/bench-baremetal.sh](scripts/bench-baremetal.sh): the switches of its README's "lit world" recipe, `--console series-s`, plus `BAREMETAL_TRACE_FRAME_TIME=1`. That recipe differs from VIctory's A in ways that matter for a comparison: it drops the top texture mip (`BAREMETAL_TEXTURE_DROP_TOP_MIP=1`) and turns console pipelines off.
+
+**Run BM1 (15:12 UTC, from a Mac idle 23 minutes).** The first world frames took 11–12 s each while Metal compiled compute pipelines one by one (1–6 s each, no disk-cache hits) with a black window; the user reached player control in the prologue about 15 minutes after start. The window was presented larger on screen than VIctory's, but the title rendered at 1280x720 (main depth target 1280x720; scene 853x480, upscaled). Window 15:24:32–15:27:58 UTC, 861 per-frame `frame time:` reports (`BAREMETAL_TRACE_FRAME_TIME=1`), 1 shader translated fresh inside it:
+
+| Measure (median per frame) | BM1 (BareMetalVI) | A1 (VIctory, `24gb`) |
+|---|---:|---:|
+| Frame time (`wall`) | **239 ms (4.2 fps)**; range 206–862 | 290 ms (3.4 fps) |
+| Draws | 4,521 (dispatches 3,935) | 4,443 |
+| GPU execution, from Metal's command-buffer times (`gpu`) | **86 ms** (42–139) | not available through D3DMetal |
+| Host lock held (`lock_held`) | 169 ms: submit 90, sync 49, timer 13, lists 11 | — |
+| Descriptor entries mirrored (`mirrors`) | 82,065 (32.6 ms general path, 42.7 ms re-mirrors) | heap sync 27 ms |
+| Command buffers / submits | 51 / 21 | ~32 submissions |
+
+- **The GPU executes for about 86 ms of a 239 ms frame (about 36 %).** The rest of the frame is host CPU work under BareMetalVI's central lock: translating submissions, syncing descriptors and timers. This is the first direct GPU execution figure on this Mac; VIctory's "on the GPU" (152 ms in A1) is wall time from submission to landing and includes waiting inside D3DMetal.
+- With that GPU time, removing and overlapping the host CPU work would put a ceiling near 11–12 fps at this scene and these settings; 15 fps (67 ms) would also need about 25 % less GPU work. Not measured, an estimate from the counters.
+- BM1 was 18 % faster than A1, but not a controlled comparison: BM1 started from a cool Mac, A1 followed a warm-up run, the two drop different work (top texture mip), and each is one run. Round 2 (BM, A, A, BM) is set up to compare them.
+- BM1 exited cleanly (exit code 0). During its cold start two compute shaders were refused because Metal's compiler took over 60 s on them (its `BAREMETAL_PIPELINE_TIMEOUT_S`-style guard); their work was dropped in that run.
+- The `gpu` counter is the sum, over the command buffers completed in the frame, of Metal's `GPUEndTime − GPUStartTime` (`baremetal-metal/src/frame_time.rs`, `completed`). Command buffers that overlap on the GPU would be counted twice and idle gaps inside one would be counted, so it is GPU busy time to within those effects, not a hardware-counter residency.
+
+### 14.10. Round 2: BareMetalVI against VIctory (BM A A BM)
+
+Each project at its own recommended settings, both Series S, 1280x720, the title's own upscaler, warm caches, prologue cell, 3-minute marked windows, summarised with `FINDINGS/scripts/window.py`. BM = BareMetalVI `76c23fa6` with its README's lit-world switches; A = VIctory-macOS `VICTORY_SET=24gb`. BM2 started 11 minutes after BM1 closed (no cool-down, at the user's choice).
+
+| Run | Window (UTC) | Frame, median | Range | GPU | Host side | Draws | Fresh shaders |
+|---|---|---:|---:|---:|---|---:|---:|
+| BM2 | 15:44:54–15:48:00 (902 frames) | **202 ms (4.9 fps)** | 170–314 | 80 ms executing (Metal) | lock held 150: submit 76, sync 42, timer 14, lists 10 | 4,564 | 0 |
+| A3 | 15:58:04–16:01:06 (33 reports) | **318 ms (3.1 fps)** | 307–424 | 162 ms submission to landing | preparing 92, copy-back 34 | 4,476 | 0 |
+| A4 | 16:07:13–16:10:10 (34 reports) | **322 ms (3.1 fps)** | 315–395 | 161 ms submission to landing | preparing 94, copy-back 36 | 4,560 | 0 |
+| BM3 | 16:13:47–16:16:52 (769 frames) | **237 ms (4.2 fps)** | 199–383 | 87 ms executing (Metal) | lock held 179: submit 94, sync 49, timer 15, lists 11 | 4,575 | 0 |
+
+Picture, from a user screenshot of A3 in the prologue cell (the image is not kept in the repository): the character, clothing and hair render and are shaded; the interior lighting and the sunset through the window look plausible. The view through the window is soft and blotchy (trees, tower and figures with dithered, cut-out edges), consistent with the 853x480 scene upscaled to 1280x720 or the title's own low-resolution glass or depth-of-field effect; not determined. The presented image has black bars at the left, right and bottom of the window.
+
+**Round 2 result.** BareMetalVI 202 and 237 ms, mean 220 ms (4.6 fps); VIctory 318 and 322 ms, mean 320 ms (3.1 fps). **BareMetalVI took about 31 % less time a frame (about 1.45x the frame rate) at the same scene** (4,476–4,575 draws in all four runs). It was faster in both the coolest (BM2) and the warmest (BM3) slot; BM2 to BM3 slowed by 35 ms (17 %) with the same switches, VIctory's two middle runs differed by 4 ms.
+
+- BareMetalVI's GPU executed for 80–87 ms a frame (Metal command-buffer times), about 36–40 % of its frame. Its limit is the host CPU work under its central lock (150–179 ms a frame: submitting about 76–94 ms, descriptor and timer sync about 55–64 ms), with about 83,000 descriptor entries mirrored a frame.
+- VIctory's A3/A4 reproduced round 1's A2 (328 ms), so the D3DMetal path sits near 320 ms a frame warm on this Mac with the `24gb` set.
+- The settings are each project's own recommendation, not identical: BareMetalVI drops the top texture mip and leaves console pipelines off. Picture quality has not yet been compared side by side.
+- Memory: about 25 % of system memory was free during BareMetalVI's windows against 43–45 % during VIctory's.
+
+**What this means for the 15 fps goal.** On this Mac the GPU itself is not the limit: about 80–87 ms of real GPU work a frame bounds the frame rate near 11–12 fps at this scene and these settings if all host CPU work were overlapped. The host CPU work (descriptor translation, submission) is what to attack next; in BareMetalVI it is already the visible bottleneck, in VIctory it is hidden behind D3DMetal and the copy-and-wait cycle. 15 fps would also need about 20–25 % less GPU work.
+
+
+**Picture, BM3 against A3** (user screenshots of the same window view in the prologue cell; images not kept in the repository). BareMetalVI's picture is clearly less correct than VIctory's:
+
+- The scene is heavily over-exposed: the window frame and the view outside are blown out to orange-white, with bright speckle over the ground, where A3 shows a graded sunset.
+- The character is a dark silhouette with blotchy, noisy hair and bright speckles; the orange shirt that A3 shows is not visible. The interior walls are near black.
+- The view outside is washed out and noisy rather than soft.
+
+This matches open faults BareMetalVI lists itself (indoor light without its structure builder, white patches and speckle, exposure saturating when its histogram stays empty, hair). Part of its speed may therefore come from work it does not do or does wrongly (dropped top mip, refused shaders whose work is dropped, its structure builder off), so the 1.45x is an upper bound on what its architecture gives at equal picture until the picture matches.
