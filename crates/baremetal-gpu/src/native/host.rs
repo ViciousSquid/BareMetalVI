@@ -1520,6 +1520,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if gone.is_empty() {
             return;
         }
+        super::mirror_cost::released();
         // Purge cached descriptor snapshots from earlier pool-table generations now so
         // `mirror_cache` cannot pin a released pool's or stale alias's buffer across unmap.
         self.mirror_cache.borrow_mut().retain(|record, c| {
@@ -3409,6 +3410,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         let _remirror = Timer::counted(Metric::Remirror, Metric::Remirrors);
         let pool_gen = self.memory.generation();
+        super::mirror_cost::generation(pool_gen);
         // `BAREMETAL_TRACE_DESCRIPTORS`: each entry mirrored again counted by why (#15).
         let trace = super::descriptor_trace::on();
         let program = binding.map_or("no binding", |b| &*b.name);
@@ -3510,6 +3512,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if super::silent::on() {
                     super::silent::used("table-view", program, slot as u32);
                 }
+                // What the cache holds of a general mirror's record, asked before it runs and
+                // outside its time.
+                let before = timed.map(|_| std::time::Instant::now());
+                let why = (before.is_some() && matches!(kind, Quick::General) && self.cache_mirrors)
+                    .then(|| self.cache_why(h, record, pool_gen, res_gen));
                 let began = timed.map(|_| {
                     // A replay noted by an earlier mirror that was not timed (a device write's).
                     super::mirror_cost::take_replayed();
@@ -3530,10 +3537,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 } else {
                     self.mirror(handle)
                 };
-                if let Some(began) = began {
+                if let (Some(before), Some(began)) = (before, began) {
                     let ended = std::time::Instant::now();
-                    super::mirror_cost::piece(self.cost_kind(record, kind, quick_taken, &result), began, ended, 0, 0);
-                    timed_inside.set(timed_inside.get() + began.elapsed().as_nanos() as u64);
+                    let cost = self.cost_kind(record, kind, quick_taken, &result);
+                    super::mirror_cost::piece(cost, began, ended, 0, 0);
+                    if let Some(why) = why {
+                        super::mirror_cost::general(cost, why, matches!(result, Ok(false)));
+                    }
+                    timed_inside.set(timed_inside.get() + before.elapsed().as_nanos() as u64);
                     timed_nested.set(timed_nested.get() + 1);
                 }
                 match result {

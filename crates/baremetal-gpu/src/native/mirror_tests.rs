@@ -358,6 +358,9 @@ fn the_cost_trace_counts_each_mirror_by_its_kind() {
     for kind in ["typed=", "null=", "failed=", "other="] {
         assert!(!line.contains(kind), "{line}");
     }
+    // The second line: the texture view decoded because the cache had no snapshot of it, then
+    // replayed from one.
+    assert!(line.contains(" image_cold=16 ") && line.ends_with(" replay_hit=16"), "{line}");
 }
 
 /// The steady world's descriptor work a frame, in the mix measured on an M5 Air (#537): about

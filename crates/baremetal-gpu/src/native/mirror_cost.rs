@@ -5,7 +5,9 @@
 //! each changed record, each mirror of a changed entry by what the entry turned out to be, and
 //! what is left of the check (the work a table costs whatever it holds). The frame log prints,
 //! for each kind, the pieces a frame (the sampled count times [`EVERY`]), the mean time of one,
-//! and the time a frame that makes.
+//! and the time a frame that makes. A second line says why the general path's timed mirrors
+//! found no usable snapshot in the mirror cache ([`Why`]), and how often the pool table changed
+//! and released pools in a frame.
 //!
 //! The clock reads are in the times. Their cost is measured once, at the first use, and taken off
 //! each timed piece. Only sampled checks read the clock, so the run itself slows by about a
@@ -90,6 +92,70 @@ impl Kind {
 
 const KINDS: usize = Kind::ALL.len();
 
+/// What the mirror cache held of a record when a timed general mirror began: why it decoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// No snapshot of the record.
+    Cold,
+    /// A snapshot from an earlier pool-table generation, of a buffer view over title memory
+    /// whose own pages are mapped as they were then (the same signature).
+    SamePages,
+    /// The same, but the mappings under the view did change.
+    MovedPages,
+    /// A snapshot from an earlier pool-table generation, of a texture view.
+    Texture,
+    /// A snapshot from an earlier pool-table generation, of anything else.
+    OtherMemory,
+    /// The pool table is as it was; the view's resource, or any for a view that names none,
+    /// changed.
+    Resource,
+    /// The span buffer the snapshot shows was made again.
+    Span,
+    /// A usable snapshot: the mirror replays it.
+    Hit,
+}
+
+impl Why {
+    #[cfg(target_os = "macos")]
+    const ALL: [Why; 8] = [
+        Why::Cold,
+        Why::SamePages,
+        Why::MovedPages,
+        Why::Texture,
+        Why::OtherMemory,
+        Why::Resource,
+        Why::Span,
+        Why::Hit,
+    ];
+
+    #[cfg(target_os = "macos")]
+    fn name(self) -> &'static str {
+        match self {
+            Why::Cold => "cold",
+            Why::SamePages => "same_pages",
+            Why::MovedPages => "moved_pages",
+            Why::Texture => "texture",
+            Why::OtherMemory => "other_memory",
+            Why::Resource => "resource",
+            Why::Span => "span",
+            Why::Hit => "hit",
+        }
+    }
+}
+
+/// The general mirrors of the second line, by what they turned out to be.
+#[cfg(target_os = "macos")]
+const GROUPS: [&str; 4] = ["image", "typed", "other", "replay"];
+
+/// Sampled general mirrors since the last log line, by group and by [`Why`], and those of each
+/// group that were put off (no view made).
+static WHYS: [[AtomicU64; 8]; 4] = [const { [const { AtomicU64::new(0) }; 8] }; 4];
+static PUT_OFF: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Pool-table generations seen to change at a table check, and calls that found pools released.
+static GENERATIONS: AtomicU64 = AtomicU64::new(0);
+static RELEASES: AtomicU64 = AtomicU64::new(0);
+static LAST_GENERATION: AtomicU64 = AtomicU64::new(0);
+
 /// Sampled pieces since the last log line: how many, and their nanoseconds (clock cost taken off).
 static COUNT: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 static NANOS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
@@ -171,6 +237,64 @@ fn add(kind: Kind, nanos: u64) {
     NANOS[kind as usize].fetch_add(nanos, Relaxed);
 }
 
+/// A table check runs at pool-table generation `generation`: counts the changes of it.
+#[inline]
+pub(crate) fn generation(generation: u64) {
+    if on() && LAST_GENERATION.swap(generation, Relaxed) != generation {
+        GENERATIONS.fetch_add(1, Relaxed);
+    }
+}
+
+/// The host found pools released since it last looked (it then purges the mirror cache).
+#[inline]
+pub(crate) fn released() {
+    if on() {
+        RELEASES.fetch_add(1, Relaxed);
+    }
+}
+
+/// A timed general mirror that turned out `kind`, with what the cache held of its record before
+/// (`why`) and whether it was put off.
+pub(crate) fn general(kind: Kind, why: Why, put_off: bool) {
+    let group = match kind {
+        Kind::Image => 0,
+        Kind::Typed => 1,
+        Kind::Replay => 3,
+        _ => 2,
+    };
+    WHYS[group][why as usize].fetch_add(1, Relaxed);
+    PUT_OFF[group].fetch_add(u64::from(put_off), Relaxed);
+}
+
+/// The second line: the general mirrors since the last call by group and why, a frame.
+#[cfg(target_os = "macos")]
+pub(crate) fn whys(frames: u64) -> String {
+    let frames = frames.max(1) as f64;
+    let a_frame = |n: u64| (n * EVERY) as f64 / frames;
+    let mut parts = vec![format!(
+        "generations={:.1} releases={:.2}",
+        GENERATIONS.swap(0, Relaxed) as f64 / frames,
+        RELEASES.swap(0, Relaxed) as f64 / frames
+    )];
+    for (group, name) in GROUPS.iter().enumerate() {
+        let counts: Vec<String> = Why::ALL
+            .iter()
+            .filter_map(|why| {
+                let n = WHYS[group][*why as usize].swap(0, Relaxed);
+                (n != 0).then(|| format!("{name}_{}={:.0}", why.name(), a_frame(n)))
+            })
+            .collect();
+        let put_off = PUT_OFF[group].swap(0, Relaxed);
+        if !counts.is_empty() {
+            parts.push(counts.join(" "));
+        }
+        if put_off != 0 {
+            parts.push(format!("{name}_put_off={:.0}", a_frame(put_off)));
+        }
+    }
+    parts.join(" ")
+}
+
 /// The general mirror in progress was served from the mirror cache.
 #[inline]
 pub(crate) fn note_replayed() {
@@ -233,6 +357,11 @@ pub(crate) fn log(frame: u64) {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let frames = frame.saturating_sub(LAST.swap(frame, Relaxed));
     tracing::info!(frame, "descriptor mirror cost: {}", summary(frames));
+    tracing::info!(
+        frame,
+        "descriptor mirror decodes: a frame, general mirrors by what the cache held: {}",
+        whys(frames)
+    );
 }
 
 #[cfg(test)]
@@ -250,10 +379,11 @@ static CAPTURING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub(crate) fn capture(f: impl FnOnce()) -> String {
     let _one = CAPTURING.lock().unwrap_or_else(|e| e.into_inner());
     summary(1);
+    whys(1);
     FORCED.with(|c| c.set(true));
     f();
     FORCED.with(|c| c.set(false));
-    summary(1)
+    format!("{} | {}", summary(1), whys(1))
 }
 
 #[cfg(test)]
