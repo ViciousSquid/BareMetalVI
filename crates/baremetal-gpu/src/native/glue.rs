@@ -664,7 +664,14 @@ fn probe_worker() -> Option<&'static ProbeWorker> {
             if cfg!(test) || std::env::var("BAREMETAL_PROBES_ASYNC").as_deref() != Ok("1") {
                 return None;
             }
-            ProbeWorker::spawn()
+            // One line at the first submission, so a run's log shows whether the switch took.
+            let worker = ProbeWorker::spawn();
+            if worker.is_some() {
+                tracing::info!("texture probes on a worker thread (BAREMETAL_PROBES_ASYNC=1)");
+            } else {
+                tracing::warn!("BAREMETAL_PROBES_ASYNC=1: no worker thread, probes stay on the submitting thread");
+            }
+            worker
         })
         .as_ref()
 }
