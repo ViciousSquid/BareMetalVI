@@ -1,0 +1,83 @@
+# Next session: start here
+
+**Written:** 2026-11-30, end of session. Read this first, then [README.md](README.md) (the fork's full handoff and investigation log). VIctory-macOS's own history is in [`victory/FINDINGS/`](../victory/FINDINGS/).
+
+## The goal
+
+15+ fps in the world on the owner's **M5 MacBook Air (24 GB, fanless, 10-core GPU, macOS 26.7.2)**, using one fork that combines BareMetalVI and VIctory-macOS where appropriate, optimised for Apple Silicon's unified memory. **Picture parity with VIctory-macOS comes before speed.**
+
+## Where everything is
+
+| What | Where |
+|---|---|
+| The one repository | **ViciousSquid/BareMetalVI** (private). Local clone `~/Developer/BareMetalVI`. Work on `main`; `dev` tracks `upstream/dev`. |
+| Remotes | `origin` = ViciousSquid/BareMetalVI, `upstream` = BareMetalVI/BareMetalVI |
+| Layout | root = BareMetalVI (its own Cargo workspace); `victory/` = VIctory-macOS with full history (separate workspace); `victory-archive/*` branches = old VIctory branches |
+| `main` head at writing | `74e148b3` (upstream `dev` `b7854733` + PR #440 + fork findings, scripts and policy exceptions) |
+| Build | `PATH="$(rustup run 1.98.1 rustc --print sysroot)/bin:$PATH" cargo build --release --target x86_64-apple-darwin -p baremetal` (or `tools/macos/native-setup.sh`). x86_64 binary under Rosetta. |
+| Run logs | `runs/<date>-<id>/baremetal.log` (git-ignored). The BM5 pass trace (334 MB, game content) is in `runs/trace-bm5/`: never commit or upload it. |
+| Game folder | Not in the repository. Ask the owner, or check the session memory; pass it as `BAREMETAL_GAME_DIR`. |
+| Old VIctory-macOS checkout | `~/Developer/VIctory-macOS` (worktree `claude/victory-game-optimization-cbfbbf` has VIctory's built Wine and warm caches in its `target/`). |
+| Public fork ViciousSquid/VIctory-macOS | To be deleted; everything is in this repository. Waiting for the owner (gh lacks `delete_repo`: `gh auth refresh -h github.com -s delete_repo`, then `gh repo delete ViciousSquid/VIctory-macOS --yes`). |
+
+## Rules that bind every session
+
+- **Every game run is attended.** The owner starts the intro by hand. Prepare a run, then ask before starting it; they say "in the cell" when standing in the prologue cell facing the window.
+- **Never force-kill a BareMetalVI run and never attach a sampler** (upstream rule: it can strand GPU memory until a reboot). The owner closes the game window.
+- **One game run at a time.** Never set `VICTORY_PHYSICAL_TILES` / physical-tiles switches on this Mac (a run with it reset the machine on 2026-11-30).
+- **Check a diagnostic actually fires (its log line) before asking for a run** (BM7 lesson).
+- **Keep `FINDINGS/` updated after every run, then commit and push** (the owner asked for this).
+- **Repository policy** (`cargo xtask policy` must pass): no `.py` files (wrap Python in `.sh` like `FINDINGS/scripts/window.sh`), nothing from the title (no disassembly, dumps, shaders, screenshots), files under 512 KiB. `HANDOFF.md` is git-ignored by upstream's `.gitignore`.
+- **Sharing with upstream:** test reports go as a **comment on the PR they test** and/or a **new post in the Discord forum #test-reports** (one post per test run; the channel's template: Build/commit, Mac, Native or CrossOver, Save/scene, FPS, Works?, What broke, Logs or screenshot; tags Native/CrossOver + Works/Crash/Graphics/Performance/Audio). Not in #dev-chat, no gists, no captures in PRs. Code goes as a branch on a **GitHub fork in BareMetalVI's network** plus a draft PR to `dev`. This private repo was created, not forked, so it cannot open PRs: fork under another name (e.g. `ViciousSquid/BareMetalVI-pr`), push only that change, draft PR, `Refs #…`. Ask the owner before posting anything.
+- **Discord via computer use:** background typing does not register in Discord's editor; full-screen keystrokes are needed (ask for full-screen control). Use shift+Return for line breaks; beware macOS's "double space adds a full stop" inside code blocks.
+
+## How to run and measure
+
+```bash
+cd ~/Developer/BareMetalVI
+BAREMETAL_GAME_DIR=<game folder> FINDINGS/scripts/bench.sh <label>   # README lit-world switches + BAREMETAL_TRACE_FRAME_TIME=1 BAREMETAL_AMBIENT=1, Series S
+FINDINGS/scripts/mark.sh start "user: in the cell"                    # when the owner says so; wait 3 minutes
+FINDINGS/scripts/mark.sh end "3 min window"
+FINDINGS/scripts/window.sh runs/<run>/baremetal.log                  # medians: frame, gpu, lock_held and parts, mirrors, draws
+tools/macos/run-summary.sh runs/<run>/baremetal.log                   # upstream's summary: refused shaders, GPU errors, end of run
+```
+
+Extra `BAREMETAL_*` variables in the environment pass through. Warm caches: a run reaches the cell in a few minutes; after a translator change the first run is cold (about 15 minutes).
+
+## Where things stand
+
+**Speed (prologue cell, Series S, 1280x720, warm):** BareMetalVI 202–242 ms (4.1–4.9 fps); with `BAREMETAL_AMBIENT=1` 218 ms (4.6 fps). VIctory-macOS (D3DMetal, `VICTORY_SET=24gb`) 318–328 ms. Metal reports only 80–87 ms of GPU execution a frame (106 ms with ambient); the **host lock** (150–180 ms: `hold_submit` 76–94, `hold_sync` 38–50, about 82k descriptor mirrors a frame) is the limit. Ceiling with host work hidden: about 11–12 fps; 15 fps also needs about 20–25 % less GPU work.
+
+**Picture against VIctory, same view:**
+
+| Fault | State |
+|---|---|
+| Character drawn as a dark silhouette | **Fixed** by upstream draft PR #440 (three skinned-mesh culling programs no longer refused). Merged into our `main`. |
+| Interior near black | **Fixed** with `BAREMETAL_AMBIENT=1` (upstream #544, merged; now in `bench.sh`). |
+| Shirt dark with red/blue patches | **Fixed** by the same ambient light (it was missing indirect light). Component mapping ruled out: no `:map` in a traced frame. |
+| Window over-bright with speckle | **Open, main lead below.** |
+| Hair blotchy | Open (upstream #308). |
+
+## The open lead: window glare and speckle
+
+1. The scene's 853x480 R11G11B10 target `u1.13` (key `0x7f8f7c8a5c90`, address `0xd27d60000`) holds about 1,100–1,500 non-finite texels and values at 65,024 (the format's maximum).
+2. BM6 flow snapshots: it already holds them **before** `CS_FinalGather_0` (`2dc364df5d3278b8`) runs, and neither final gather changes them. No pass in the traced frame writes it, and no clear targets it. `CS_ScreenProbes_TemporalResolve_ReflectiveCaustics` (`34fb51b8a0312e82`) and `CS_SpatialFilter_Std` (`63381c3250b287fa`) read it.
+3. In BM5's pass trace, the final gather's binding of it is **`:mir=stale`**: the GPU's mirror of that descriptor entry was out of date when the pass ran. The frame has 49,865 `:mir=stale` and 16,306 `:mir=none` marks.
+4. Working theory: the final gather writes through a stale descriptor into another texture; the named texture is never written and keeps stale non-finite contents; the readers spread them into glare and speckle. Matches upstream #329 (non-finite HDR texels, "earlier write or inherited/stale contents") and #230 (stale/null entries and black surfaces).
+
+**Next step (offline, no game run):** in the code, find how a table entry ends up `:mir=stale` and why a compute dispatch's UAV entry is not re-mirrored before it runs. Start in `crates/baremetal-gpu/src/native/host.rs` (mirroring, `remirror_tables`, `mirrors_deferred`, `device_mirror`), the `mir=` marks of `BAREMETAL_TRACE_PASSES_KEY` (`docs/native-host-2.md` around its description), and `docs/host-lock-*-pass.md` (recent mirroring optimisations that may defer mirrors). Then design an attended test that proves it (for example, forcing a re-mirror of that entry before the dispatch, behind a new off-by-default diagnostic switch documented in `docs/switches/`), and only then a fix. A fix here could help the picture (#329, #230) and the lock (#23) together.
+
+Note: `BAREMETAL_DEBUG_FILL_INPUT` silently does nothing for this binding (`NativeHost::table_texture` returns `None`), so it cannot zero the texture as it stands.
+
+## Shared upstream so far
+
+- PR #440 comment (A/B on this Mac): https://github.com/BareMetalVI/BareMetalVI/pull/440#issuecomment-7286124778
+- #23 comment (lock counters): https://github.com/BareMetalVI/BareMetalVI/issues/23#issuecomment-7286125441
+- PR #544 comment (ambient test): https://github.com/BareMetalVI/BareMetalVI/pull/544#issuecomment-7286873750
+- Discord #test-reports posts: "M5 Air 24 GB - prologue cell - #440 test - 4.1 fps" (plus a reply with `run-summary.sh` output: 0 refused, and the shirt-colour correction) and "M5 Air 24 GB - prologue cell - BAREMETAL_AMBIENT=1 (#544) - 4.3 fps".
+- Maintainer Olima34 said they'd check the component-mapping and `still_null` questions; the mapping one is answered (not the cause).
+- A secret gist of an early report exists on the owner's account (redundant; the owner may delete it).
+
+## Possible first code PR
+
+Add the M5 Air measurement to `docs/switches/BAREMETAL_AMBIENT.md` (their rules ask for measured effect): with ambient, 218 ms median against 202–242 ms without, GPU 106 against 80–87 ms, lock-bound so no frame-time change; picture: interior lit, shirt colour right. Ideally after a clean on/off A/B pair. Follow the fork-and-draft-PR steps above.
