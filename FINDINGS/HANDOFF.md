@@ -14,6 +14,7 @@ The diagnostics are now grouped under FINDINGS/. The root-level results.txt, res
 
 ## Current execution status
 
+- **Current baseline (2026-11-30, merged tree):** `VICTORY_SET=24gb`, `--console series-s`, `VICTORY_UPSCALER=6`, 1280x720: about 290–330 ms a frame (3.0–3.4 fps) in the prologue cell with a warm shader cache; the Air slowed 13 % over 40 minutes of runs from heat alone.
 - Tested game build: 1.0.2.1. Runs up to the morning of 2026-11-30 were on pre-merge code. From the afternoon of 2026-11-30 the game runs on the merged tree with the **Series S** profile; see finding.md section 14 for those runs.
 - **Series S needs `VICTORY_UPSCALER=6` at 1280x720.** Without it FSR4 refuses the size and the 3D scene stays black behind the credits (finding.md 14.3).
 - **Game runs are attended.** The user starts the unskippable intro by hand and must be at the Mac for every run; prepare a run, then ask before starting it. Use [FINDINGS/scripts/bench.sh](scripts/bench.sh) and [mark.sh](scripts/mark.sh).
@@ -124,7 +125,7 @@ The user's DiagnosticReports search returned no matching compiler crash report, 
 ## Next tasks, in order
 
 0. ~~Re-establish everything on the merged tree first.~~ Done 2026-11-30 (finding.md 14.1, 14.5): setup re-run, patch counts and zero refusals confirmed, shader cache warmed for Series S. Keep `VICTORY_PHYSICAL_TILES` off (see the warning above).
-1. **Establish a reproducible baseline.** In progress: the measured round A (`VICTORY_SET=24gb`) / B (pre-merge switches with `VICTORY_FLIGHT1=1`), Series S, `VICTORY_UPSCALER=6`, order A B B A from a Mac idle 20–30 minutes, 3-minute marked windows in the prologue, read with `tools/perf/world-report.sh`.
+1. ~~Establish a reproducible baseline.~~ Round 1 done 2026-11-30 (finding.md 14.6): `VICTORY_SET=24gb` + Series S + `VICTORY_UPSCALER=6` at 1280x720 ran the prologue cell at 290 and 328 ms (mean 309 ms, 3.2 fps), about 10 % faster than the pre-merge switches (348 and 335 ms). This is the baseline. Next: single switches against it in A, A+x, A+x, A rounds from a cool Mac, starting with `VICTORY_FLIGHT1=1` and `VICTORY_AMBIENT=1` (finding.md 14.7).
 2. **Synchronise the measurements.** Capture the VIctory log, process CPU/RSS, full powermetrics output and a useful process profile over the same interval. Record start/end timestamps and PIDs.
 3. **Test cold versus warm pipeline compilation.** Run once with the existing cache state, then repeat the same scene with the cache retained. Compare MTLCompilerService CPU time, pipeline creation counters, GPU residency and FPS. Do not delete caches as part of the comparison.
 4. **Identify actual Wine CPU hotspots.** The previous macOS sample excerpt is not sufficient. Capture a full profile or use Instruments/targeted runtime markers if Rosetta/Wine stack unwinding hides the real functions.

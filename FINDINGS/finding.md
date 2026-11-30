@@ -575,10 +575,42 @@ Every run: fault tracking on, 1,234 masked stores, 117,413 main-image wide store
 | Copying back | 46 ms | 45 ms |
 | Draws per frame | 3,168 | 4,462 |
 
-- The user saw about 1 fps at times. Three reports held single very long frames (5.5 s, 2.7 s, 2.2 s) while preparing + GPU + copy-back stayed near 400 ms; with 112 shaders translated in the window, these are most likely shader/pipeline compilation stalls. Not yet confirmed.
+- The user saw about 1 fps at times. Three reports held single very long frames (5.5 s, 2.7 s, 2.2 s) while preparing + GPU + copy-back stayed near 400 ms; with 112 shaders translated in the window, these are most likely shader/pipeline compilation stalls. Run A1 (same switches, 0 shaders translated, no stalls) supports this; it is not proven per frame.
 - Host copies of title memory were given up and made again under memory pressure throughout (about 1,480 remade by the end of run 1), although `memory_pressure` reported 69 % free system memory during 1c. The `24gb` set gives up host textures below 20 % free.
 - For context only (different Mac, profile and day): upstream's M5 Air 16 GB, Series X, warm, in the prologue cell: 331 ms, GPU 174, preparing 104, copy-back 38, 4,857 draws (`docs/m5-air.md`). The GPU part here is about the same; preparing is about 30 ms higher.
 
-### 14.6. Next
+### 14.6. Measured round 1 (A B B A)
 
-The measured round: A (`24gb`) and B (pre-merge switches: fault tracking, masked stores, `VICTORY_FLIGHT1=1`), both with Series S and `VICTORY_UPSCALER=6`, in the order A B B A, from a Mac idle for 20–30 minutes. B also tests `VICTORY_FLIGHT1` (prepare the next flight while the GPU runs the last) against the `24gb` set's `VICTORY_ASYNC_SUBMIT`.
+Switch set A = `VICTORY_SET=24gb`; B = fault tracking, masked stores and `VICTORY_FLIGHT1=1` (the pre-merge switches). Both: Series S, `VICTORY_UPSCALER=6`, 1280x720, wide-store lists from the cache. Each window is 3 minutes of five-second frame-rate lines from the moment the user reports standing in the prologue cell with control, summarised with [FINDINGS/scripts/window.py](scripts/window.py) (all reports in the window; `tools/perf/world-report.sh` skips the first 60 s). The round started 9 minutes after run 1c ended, not after the recommended 20–30 minute cool-down, at the user's choice.
+
+| Run | Window (UTC) | Frame, median | Range | Preparing | On the GPU | Copying back | Draws | Fresh shaders | Memory give-ups |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| A1 | 14:08:09–14:11:15 (33 reports) | **290 ms (3.4 fps)** | 279–300 | 86 | 152 | 32 | 4,443 | 0 | 6 |
+| B1 | 14:18:40–14:21:45 (34 reports) | **348 ms (2.9 fps)** | 274–427 | 101 | 172 | 23 | 4,580 | 6 | 0 |
+| ~~B2~~ (invalid: view turned) | 14:27:02–14:30:12 (35 reports) | 434 ms (2.3 fps) | 408–1,336 | 132 | 205 | 24 | 5,894 | 81 | 0 |
+| B2b | 14:38:46–14:41:47 (33 reports) | **335 ms (3.0 fps)** | 324–423 | 98 | 170 | 23 | 4,574 | 0 | 0 |
+| A2 | 14:46:04–14:49:08 (34 reports) | **328 ms (3.1 fps)** | 317–362 | 96 | 163 | 36 | 4,524 | 0 | 0 |
+
+- A1 against warm-up 1c (same switches, 404 ms): the stalls are gone (no report over twice its preparing + GPU + copy-back), no shader was translated in the window, and host-copy give-ups under memory pressure fell from 311 to 6. 1c's window was still translating 111 shaders.
+- `world-report.sh` on the same window (22 reports after its 60 s skip): 290 ms, preparing 85, GPU 151, copy-back 32, 4,396 draws, 34 µs of GPU per draw.
+- System memory was 40 % free shortly after the window, with the game still running.
+- B1 against A1: 58 ms (20 %) slower at about the same draws (4,580 against 4,443). GPU wall time 172 against 152 ms and preparing 101 against 86 ms; copy-back lower (23 against 32 ms). B1 ran second and so warmer; the round's order (A B B A) is there to separate heat from switches, so do not read A1 against B1 alone.
+- B2 is excluded: the character was turned about 180° by accident during the window, so the scene differed. Facing the other way drew 29 % more (5,894 against 4,580), needed 81 shaders never translated before, and had two stalls (1.3 s and 0.9 s). It shows how much the view alone moves these figures; it is repeated as B2b. B2b (same switches, view untouched) measured 335 ms at 4,574 draws, within 4 % of B1.
+- B leaves buffer aliasing at its default (on above 20 GiB): B1 aliased three large title buffers (1.34 GB, 1.22 GB, 21 MB) with `mach_vm_remap`. System memory was 26 % free after B1's window, against 40 % after A1's. B1 logged no host-copy give-ups under memory pressure (its memory thresholds are the defaults, not the `24gb` set's 20 %/26 %).
+- For context only: upstream's warm M5 Air 16 GB, Series X, prologue cell, 331 ms (preparing 104, GPU 174, copy-back 38, 4,857 draws). A different Mac, profile and switch set; not a comparison.
+
+**Round 1 result.** A (`24gb`) 290 and 328 ms, mean 309 ms (3.2 fps); B (pre-merge switches) 348 and 335 ms, mean 342 ms (2.9 fps). **A is about 32 ms (10 %) a frame faster** at the same scene (4,443–4,580 draws in all four valid runs).
+
+- The order A B B A puts heat on both sides: A1 ran coolest and A2 warmest, and the mean run times of the two sides are within a minute of each other (A 14:28, B 14:29 UTC), so a steady warming cancels out of the means. A1 to A2 alone slowed by 38 ms (13 %) with identical switches, which is the size of the heat effect on this fanless Mac over 40 minutes; `pmset -g therm` recorded no warning.
+- Per pair: A1 was 58 ms faster than B1 (next run); A2 was 7 ms faster than B2b (previous run). A won both pairs, by much less in the warm pair.
+- Where A gains: GPU wall time (152/163 against 172/170 ms) and preparing (86/96 against 101/98 ms). B copies back less (23 against 32/36 ms), consistently.
+- A differs from B in many switches at once (`VICTORY_NO_HANG_WATCHDOG`, `VICTORY_STEP_OVER=pool`, `VICTORY_ALIAS_BUFFERS=0`, the 20 %/26 % memory marks, `VICTORY_EVICT_HEAP_UAV`, `VICTORY_SPILL_SHADERS`, `WINEMSYNC`, `VICTORY_ASYNC_SUBMIT`, `VICTORY_QUICK_SYNC`, `VICTORY_DISJOINT_SPANS`, `VICTORY_CENSUS_FAST`), and B adds `VICTORY_FLIGHT1`. This round does not say which of them makes the difference.
+- One round, one scene, four valid runs. A 10 % gap with a 13 % heat drift inside the round is a lead, not a settled figure; a second round from a cool Mac would firm it up.
+
+**Baseline for further work on this Mac: `VICTORY_SET=24gb`, Series S, `VICTORY_UPSCALER=6`, 1280x720, prologue cell: about 290–330 ms a frame (3.0–3.4 fps), GPU about 150–165 ms, preparing about 85–95 ms, copy-back about 32–36 ms.**
+
+### 14.7. Next
+
+1. Take A as the base and test single switches against it, one per pair of runs (A, A+x, A+x, A), in particular `VICTORY_FLIGHT1=1` on top of A (B's lower copy-back) and `VICTORY_AMBIENT=1` (in upstream's `m5air-16gb` set, part of a 3.9 % gain there).
+2. Start rounds from a Mac idle for 20–30 minutes; this round showed a 13 % drift in 40 minutes.
+3. Keep the view untouched in the window (B2 showed +29 % draws and +25 % frame time from turning around).
