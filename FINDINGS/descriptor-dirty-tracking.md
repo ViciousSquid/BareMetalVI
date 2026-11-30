@@ -37,6 +37,26 @@ Every figure below is marked **measured in game**, **measured in a benchmark** (
 - **The plain buffer views are the largest single piece** (9.75 ms) by their number, at 259 ns each.
 - The path's time rose through the window with heat (the last two lines read 39 and 42 ms), so 34.6 ms is the window's mean, not a constant. The counts agree with D1 and D2 (79k mirrored, 170k checked, 9.5k tables, 8.2k clean).
 
+## Run E2: a fresh baseline of the counters (2026-11-30, 23:05:37 to 23:08:38 UTC)
+
+The usual recipe with `BAREMETAL_TRACE_FRAME_TIME=1`, same binary, log `runs/20261130-230355-U2leg8`, 717 frames, three ambient passes encoded. The Mac was warmer than in E1 and the frame-time trace adds its own cost, so its times are not E1's: frame 252 ms median (4.0 fps), GPU 102 ms, `remirror` 52.1 ms (8,412 calls), `mirror` 30.9 ms. The counts are the ones to keep, medians a frame:
+
+| | a frame |
+|---|---:|
+| Mirrors | 83,062 |
+| Quick path | 54,929 (`miss_uncacheable` 55,102) |
+| Cache hits | 32,988 |
+| Cache misses that decode: stale / cold | 2,437 / 2,061 |
+| by kind: typed buffer / texture | 2,292 / 2,243 |
+| Tables checked / clean | 9,459 / 8,219 |
+| Distinct cached records in use | 3,133 (no evictions) |
+| Texture views made / reused by the backend | 0 / 1,118 |
+| Typed buffer views made / reused | 1,013 / 735 |
+| Device-announced mirrors | 19,009, 4.7 ms |
+| `follow_title_pages` | 5.2 ms, 94,235 entries visited |
+
+They match D1 almost figure for figure, so yesterday's baseline stands on current code. Against E1's 34.6 ms for the same path without the frame-time trace, the traced `remirror` (52.1 ms) carries roughly 15 ms of trace cost and heat.
+
 ## 1. The pipeline as it is, and where it spends
 
 **How a descriptor reaches the GPU.** When the title makes a view, the host writes a 12-byte record into the 32-byte slot: a tag, a dense index into the host's view list, and that entry's generation (`descriptor.rs`, `record`). Equal views share one index. The title then copies slots into its shader-visible heap with plain stores, which no call reports. At every draw and dispatch, when the work is encoded (`NativeHost::prep`, from `execute`), `remirror_tables` checks each bound table over `max(16, what the shaders' metadata counts)` entries: it reads each record, compares it with the entry's stamp (the record last mirrored, the pool-table generation and the resource epoch), and mirrors the ones that differ. A table already checked in the same `execute` with nothing moved is skipped as clean.
