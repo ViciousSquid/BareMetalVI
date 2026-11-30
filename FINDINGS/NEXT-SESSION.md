@@ -60,14 +60,14 @@ Extra `BAREMETAL_*` variables in the environment pass through. Warm caches: a ru
 
 ## The open lead: window glare and speckle
 
-1. The scene's 853x480 R11G11B10 target `u1.13` (key `0x7f8f7c8a5c90`, address `0xd27d60000`) holds about 1,100–1,500 non-finite texels and values at 65,024 (the format's maximum).
-2. BM6 flow snapshots: it already holds them **before** `CS_FinalGather_0` (`2dc364df5d3278b8`) runs, and neither final gather changes them. No pass in the traced frame writes it, and no clear targets it. `CS_ScreenProbes_TemporalResolve_ReflectiveCaustics` (`34fb51b8a0312e82`) and `CS_SpatialFilter_Std` (`63381c3250b287fa`) read it.
-3. In BM5's pass trace, the final gather's binding of it is **`:mir=stale`**: the GPU's mirror of that descriptor entry was out of date when the pass ran. The frame has 49,865 `:mir=stale` and 16,306 `:mir=none` marks.
-4. Working theory: the final gather writes through a stale descriptor into another texture; the named texture is never written and keeps stale non-finite contents; the readers spread them into glare and speckle. Matches upstream #329 (non-finite HDR texels, "earlier write or inherited/stale contents") and #230 (stale/null entries and black surfaces).
+1. The scene's 853x480 R11G11B10 target `u1.13` (key `0x7f8f7c8a5c90`, address `0xd27d60000`) holds about 1,100–1,500 non-finite texels and values at 65,024. Read by `CS_ScreenProbes_TemporalResolve_ReflectiveCaustics` (`34fb51b8a0312e82`) and `CS_SpatialFilter_Std` (`63381c3250b287fa`); bound as a UAV by `CS_FinalGather_0/1` and the bent-cones dilate, which do not change it (BM6 snapshots).
+2. **Ruled out (README investigation log):** a stale descriptor mirror (entries are current at submit: `PASSSUB` lists nothing for the final gathers), aliasing within the frame (nothing else touches that memory), a skipped UAV clear (no warning in any log).
+3. **What it holds:** raw words that are 32-bit floats (0.833, −0.667, −0.5, 0.667, 0.333): another resource's data from an earlier use of that memory. As R11G11B10 the negative ones are NaN/Inf. Nothing in the traced frame writes or clears it.
+4. **Open question:** what should initialise or write it before it is read (the picture is right on VIctory/D3DMetal), and when the float data got there.
 
-**Next step (offline, no game run):** in the code, find how a table entry ends up `:mir=stale` and why a compute dispatch's UAV entry is not re-mirrored before it runs. Start in `crates/baremetal-gpu/src/native/host.rs` (mirroring, `remirror_tables`, `mirrors_deferred`, `device_mirror`), the `mir=` marks of `BAREMETAL_TRACE_PASSES_KEY` (`docs/native-host-2.md` around its description), and `docs/host-lock-*-pass.md` (recent mirroring optimisations that may defer mirrors). Then design an attended test that proves it (for example, forcing a re-mirror of that entry before the dispatch, behind a new off-by-default diagnostic switch documented in `docs/switches/`), and only then a fix. A fix here could help the picture (#329, #230) and the lock (#23) together.
+**Next step (needs an attended run, check each diagnostic fires first):** (a) a pass trace over several presents from the first world frame, searching for the first write or clear of `0xd27d60000`; (b) a debug log line, off by default, when this texture's host copy is created and from what; (c) to test the effect only, an off-by-default switch that zero-fills it once when created, then compare the window glare. A fix here would go to upstream #329.
 
-Note: `BAREMETAL_DEBUG_FILL_INPUT` silently does nothing for this binding (`NativeHost::table_texture` returns `None`), so it cannot zero the texture as it stands.
+Note: `BAREMETAL_DEBUG_FILL_INPUT` silently does nothing for this binding (`NativeHost::table_texture` returns `None`).
 
 ## Shared upstream so far
 
