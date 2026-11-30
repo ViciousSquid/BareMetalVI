@@ -20,7 +20,7 @@
 | Run logs | `runs/<date>-<id>/baremetal.log` (git-ignored). The BM5 pass trace (334 MB, game content) is in `runs/trace-bm5/`: never commit or upload it. |
 | Game folder | Not in the repository. Ask the owner, or check the session memory; pass it as `BAREMETAL_GAME_DIR`. |
 | Old VIctory-macOS checkout | `~/Developer/VIctory-macOS` (worktree `claude/victory-game-optimization-cbfbbf` has VIctory's built Wine and warm caches in its `target/`). |
-| Public fork ViciousSquid/VIctory-macOS | **Deleted by the owner on 2026-11-30.** Everything it held is in this repository (`victory/` with full history, `victory-archive/*` branches). The local checkout's `origin` remote now points at a repository that no longer exists. |
+| Public fork ViciousSquid/VIctory-macOS | To be deleted; everything is in this repository. Waiting for the owner (gh lacks `delete_repo`: `gh auth refresh -h github.com -s delete_repo`, then `gh repo delete ViciousSquid/VIctory-macOS --yes`). |
 
 ## Rules that bind every session
 
