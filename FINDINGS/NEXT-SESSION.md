@@ -64,7 +64,7 @@ Extra `BAREMETAL_*` variables in the environment pass through. Warm caches: a ru
 
 Of BM4's 242 ms frame, 229 ms is the submitting thread's serial work: texture sync 139 ms (`sync_probe` 72, `hold_sync` 50, `sync_prepare` 17) and `hold_submit` 90 (mostly 82k descriptor mirrors). Textures are the one thing not zero-copy: the host keeps detiled copies and polls title memory for writes. Details and leads in README's investigation log.
 
-**A/B done (2026-11-30, on, off, off, on):** `BAREMETAL_PROBES_ASYNC=1` gives 189 and 222 ms against 229 and 262 ms off: about 40 ms a frame (16 %). No glitches in the cell; in run 4 (on) the intro video showed some tearing, not yet tied to the switch. Heat slowed like runs by 33 ms within 25 minutes (GPU time flat), so only compare neighbouring runs. Table in README's investigation log.
+**A/B done (2026-11-30, on, off, off, on):** `BAREMETAL_PROBES_ASYNC=1` gives 189 and 222 ms against 229 and 262 ms off: about 40 ms a frame (16 %). No glitches in the cell; the intro video showed some tearing in run 4 (on) only: one of two on runs, neither off run, so likely but not shown to be the switch (it halves the probe rounds during the intro). Heat slowed like runs by 33 ms within 25 minutes (GPU time flat), so only compare neighbouring runs. Table in README's investigation log.
 
 **Next:** watch the intro video with the switch on and off to see whether the tearing comes from it (movie planes are written every frame; the worker notices a write one submission later) before adding it to `bench.sh`; offer the result upstream (a #test-reports post and a comment on #23; ask first); then try `BAREMETAL_PROBE_PER_FRAME=1` the same way; then write tracking in place of polling (the large change).
 
