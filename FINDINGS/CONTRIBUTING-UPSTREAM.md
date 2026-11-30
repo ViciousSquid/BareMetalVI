@@ -83,5 +83,6 @@ Which upstream PR did what (checked on GitHub 2026-11-30; neither contains code 
 - #23 lock counters: https://github.com/BareMetalVI/BareMetalVI/issues/23#issuecomment-7286125441
 - PR #544 ambient test: https://github.com/BareMetalVI/BareMetalVI/pull/544#issuecomment-7286873750
 - #23 async-probe A/B (`BAREMETAL_PROBES_ASYNC=1`: about 40 ms a frame less on the M5 Air; heat drift; intro tearing once): https://github.com/BareMetalVI/BareMetalVI/issues/23#issuecomment-7289762925
+- #test-reports post: "M5 Air 24 GB - prologue cell - BAREMETAL_PROBES_ASYNC=1 A/B - 4.5-5.3 fps on, 3.8-4.4 off" (the async-probe A/B, linking the #23 comment).
 - #test-reports posts: "M5 Air 24 GB - prologue cell - #440 test - 4.1 fps" (with a reply holding the `run-summary.sh` confirmation and the shirt-colour correction) and "M5 Air 24 GB - prologue cell - BAREMETAL_AMBIENT=1 (#544) - 4.3 fps".
 - Candidate first code PR: the M5 Air measurement in `docs/switches/BAREMETAL_AMBIENT.md` (see NEXT-SESSION.md).

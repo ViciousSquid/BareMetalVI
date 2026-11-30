@@ -66,7 +66,7 @@ Of BM4's 242 ms frame, 229 ms is the submitting thread's serial work: texture sy
 
 **A/B done (2026-11-30, on, off, off, on):** `BAREMETAL_PROBES_ASYNC=1` gives 189 and 222 ms against 229 and 262 ms off: about 40 ms a frame (16 %). No glitches in the cell; the intro video showed some tearing in run 4 (on) only: one of two on runs, neither off run, so likely but not shown to be the switch (it halves the probe rounds during the intro). Heat slowed like runs by 33 ms within 25 minutes (GPU time flat), so only compare neighbouring runs. Table in README's investigation log.
 
-**Next:** watch the intro video with the switch on and off to see whether the tearing comes from it (movie planes are written every frame; the worker notices a write one submission later) before adding it to `bench.sh`; the #23 comment is posted; the #test-reports post is drafted in `runs/drafts/ab-probes-async-discord.md` and waits for the owner's go-ahead (Discord needs full-screen control); then try `BAREMETAL_PROBE_PER_FRAME=1` the same way; then write tracking in place of polling (the large change).
+**Next:** watch the intro video with the switch on and off to see whether the tearing comes from it (movie planes are written every frame; the worker notices a write one submission later) before adding it to `bench.sh`; the #23 comment and the #test-reports post are both up (see "Shared upstream so far"); then try `BAREMETAL_PROBE_PER_FRAME=1` the same way; then write tracking in place of polling (the large change).
 
 ## The open lead: window glare and speckle
 
@@ -85,6 +85,7 @@ Note: `BAREMETAL_DEBUG_FILL_INPUT` silently does nothing for this binding (`Nati
 - #23 comment (lock counters): https://github.com/BareMetalVI/BareMetalVI/issues/23#issuecomment-7286125441
 - PR #544 comment (ambient test): https://github.com/BareMetalVI/BareMetalVI/pull/544#issuecomment-7286873750
 - #23 comment (async-probe A/B, heat drift, intro tearing): https://github.com/BareMetalVI/BareMetalVI/issues/23#issuecomment-7289762925
+- Discord #test-reports post: "M5 Air 24 GB - prologue cell - BAREMETAL_PROBES_ASYNC=1 A/B - 4.5-5.3 fps on, 3.8-4.4 off" (async-probe A/B; tags Works, Performance, Native).
 - Discord #test-reports posts: "M5 Air 24 GB - prologue cell - #440 test - 4.1 fps" (plus a reply with `run-summary.sh` output: 0 refused, and the shirt-colour correction) and "M5 Air 24 GB - prologue cell - BAREMETAL_AMBIENT=1 (#544) - 4.3 fps".
 - Maintainer Olima34 said they'd check the component-mapping and `still_null` questions; the mapping one is answered (not the cause).
 - A secret gist of an early report exists on the owner's account (redundant; the owner may delete it).
