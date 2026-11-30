@@ -17,7 +17,9 @@ and reports whose frame time exceeds preparing + GPU + copy-back by over 2x.
 BareMetalVI logs (FINDINGS/scripts/bench.sh here, with
 BAREMETAL_TRACE_FRAME_TIME=1): the per-frame `frame time:` lines. Prints
 medians of wall, the host lock held and its biggest parts, GPU execution
-(sum of Metal command-buffer GPU times), descriptor mirrors and draws.
+(sum of Metal command-buffer GPU times), a frame's texture probe and prepare
+times (sync_probe is the worker thread's time under BAREMETAL_PROBES_ASYNC=1),
+command preparation, descriptor mirrors and draws.
 """
 import re
 import statistics as st
@@ -72,7 +74,9 @@ for path in sys.argv[1:]:
             f"{name} [BareMetalVI]: n={len(bm)} frames  frame {w:.0f} ms ({1000 / w:.1f} fps; "
             f"range {walls[0]:.0f}-{walls[-1]:.0f})  gpu {med(bm, 'gpu'):.0f}  lock_held {med(bm, 'lock_held'):.0f} "
             f"(submit {med(bm, 'hold_submit'):.0f}, sync {med(bm, 'hold_sync'):.0f}, timer {med(bm, 'hold_timer'):.0f}, "
-            f"list {med(bm, 'hold_list'):.0f})  mirrors {med(bm, 'mirrors'):.0f}  draws {med(bm, 'draws'):.0f}  "
+            f"list {med(bm, 'hold_list'):.0f})  sync_probe {med(bm, 'sync_probe'):.0f} "
+            f"({med(bm, 'probe_reads'):.0f} reads)  sync_prepare {med(bm, 'sync_prepare'):.0f}  "
+            f"prep {med(bm, 'prep'):.0f}  mirrors {med(bm, 'mirrors'):.0f}  draws {med(bm, 'draws'):.0f}  "
             f"fresh shaders {fresh}"
         )
     elif vic:

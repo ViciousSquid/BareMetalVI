@@ -20,6 +20,10 @@ unset BAREMETAL_PHYSICAL_TILES VICTORY_PHYSICAL_TILES
 before=$(ls -d "$ROOT"/runs/2*/ 2>/dev/null | sort | tail -1 || true)
 ( sleep 5
   log=$(ls -d "$ROOT"/runs/2*/ 2>/dev/null | sort | tail -1)
-  [ "$log" != "$before" ] && echo "# run $label start $(date -u +%FT%TZ) $(git -C "$ROOT" rev-parse --short HEAD)" >> "${log}baremetal.log"
+  [ "$log" != "$before" ] && {
+    echo "# run $label start $(date -u +%FT%TZ) $(git -C "$ROOT" rev-parse --short HEAD)"
+    # Every switch of this run but the game folder, so an A/B log says which side it is.
+    echo "# switches $(env | grep '^BAREMETAL_' | grep -v '^BAREMETAL_GAME_DIR=' | grep -v '^BAREMETAL_KEYS=' | sort | tr '\n' ' ')"
+  } >> "${log}baremetal.log"
 ) &
 "$ROOT/tools/macos/run-native.sh" --console series-s "$BAREMETAL_GAME_DIR"

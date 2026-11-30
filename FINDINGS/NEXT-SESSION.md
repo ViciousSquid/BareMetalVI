@@ -60,6 +60,19 @@ Extra `BAREMETAL_*` variables in the environment pass through. Warm caches: a ru
 | Window over-bright with speckle | **Open, main lead below.** |
 | Hair blotchy | Open (upstream #308). |
 
+## Speed lead: texture polling (2026-11-30 night)
+
+Of BM4's 242 ms frame, 229 ms is the submitting thread's serial work: texture sync 139 ms (`sync_probe` 72, `hold_sync` 50, `sync_prepare` 17) and `hold_submit` 90 (mostly 82k descriptor mirrors). Textures are the one thing not zero-copy: the host keeps detiled copies and polls title memory for writes. Details and leads in README's investigation log.
+
+**A/B prepared, not yet run:** `BAREMETAL_PROBES_ASYNC=1` against off, order on, off, off, on:
+
+```bash
+BAREMETAL_PROBES_ASYNC=1 BAREMETAL_GAME_DIR=<game folder> FINDINGS/scripts/bench.sh ab1-async
+grep "texture probes on a worker thread" runs/<run>/baremetal.log   # must appear within seconds; if not, the owner closes the window
+```
+
+then the usual marks and `window.sh` (it now prints `sync_probe`, `probe_reads`, `sync_prepare`, `prep`). After it: `BAREMETAL_PROBE_PER_FRAME=1`, then write tracking in place of polling (the large change).
+
 ## The open lead: window glare and speckle
 
 1. The scene's 853x480 R11G11B10 target `u1.13` (key `0x7f8f7c8a5c90`, address `0xd27d60000`) holds about 1,100–1,500 non-finite texels and values at 65,024. Read by `CS_ScreenProbes_TemporalResolve_ReflectiveCaustics` (`34fb51b8a0312e82`) and `CS_SpatialFilter_Std` (`63381c3250b287fa`); bound as a UAV by `CS_FinalGather_0/1` and the bent-cones dilate, which do not change it (BM6 snapshots).
