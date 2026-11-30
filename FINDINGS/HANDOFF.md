@@ -1,6 +1,6 @@
 # VIctory macOS — Investigation handoff
 
-**Updated:** 2026-11-28
+**Updated:** 2026-11-30
 **Repository:** ViciousSquid/VIctory-macOS
 **Purpose:** Continue the Rosetta compatibility and Apple Silicon performance investigation from the current evidence. Read this file, then the report and captures in FINDINGS/.
 
@@ -14,11 +14,69 @@ The diagnostics are now grouped under FINDINGS/. The root-level results.txt, res
 
 ## Current execution status
 
-- Tested game build: 1.0.2.1.
+- Tested game build: 1.0.2.1. All runs to date were on pre-merge code (see "Repository state" below).
 - Tested executable SHA-256: b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93.
 - Platform: Apple M5 MacBook Air with 24 GB unified memory, macOS Tahoe.
 - The user reported visible rendered frames at approximately 4 FPS after enabling fault tracking and applying generated wide-store manifests to both the main image and xboxbvhbuilder.dll.
 - The current investigation phase is performance profiling and repeatability, not speculative addition of individual Rosetta fault addresses.
+
+## Repository state — 2026-11-30
+
+- The fork's `main` was merged with upstream `pragyaangaur/VIctory-macOS:main` (235 commits) and pushed as merge commit `d55ca7d`. The merge had no conflicts. The fork is 0 commits behind upstream and differs from it only in `FINDINGS/`, `Launch.sh`, `args.txt`, `docs/updating-macos.md` and the two manifests under `runtime-patches/`.
+- The `patch/runtime-patch-data` branch was not changed. It is one commit on an older base, and both of its manifests are already in `main` byte for byte.
+- The merged tree builds for `x86_64-pc-windows-gnullvm`. `tools/macos/test-wine.sh -p victory-gpu --lib -- --skip tiled_tests` gave 854 passed, 1 failed, 45 ignored. The failure, `bindless::tests::worker_width::heap_worker_limits_ready_backing_width_and_resumes_after_drain`, passed three times out of three when run alone, so it appears load-dependent. Its cause has not been investigated.
+- `setup.sh` has not been re-run since the merge. Upstream added a `victory-metal` crate and an optional winemetal install step (`VICTORY_WINEMETAL=1`); neither has been installed or exercised here.
+- The game has **not** been run on the merged tree. Every measurement in this file and in `finding.md` was taken on pre-merge code.
+
+### What upstream now contains
+
+Read from upstream's `docs/backend.md` and `crates/victory-gpu/src/backend.rs` after the merge; none of it was exercised in this investigation:
+
+- `HostCommands` (buffer copies, buffer barriers, shader-write barriers), `HostCompute`, `HostTextures`, `HostGraphics`, `HostRenderTargets` and `HostPresent` traits, each marked done or partial in that document.
+- `HostMemory::title_buffer` and `make_title_memory_resident` for title memory in place, which the document marks done.
+- A `victory-metal` crate that reaches Metal through DXMT's winemetal bridge, with a test (`crates/victory-metal/tests/no_copy.rs`) that wraps 64 KiB of `VirtualAlloc` memory in a Metal buffer without a copy. It needs no game files and needs `tools/macos/install-winemetal.sh` to have been run.
+- A `VICTORY_HOST` selection switch; D3D12 remains the default and the Metal host is described as planned.
+- GPU texture detiling is listed there as still to come.
+
+A local, unpushed branch `backup/hostcommands-local-371363a` holds an earlier, independent attempt at a `HostCommands` trait and a "zero-copy coverage" frame-report line. It conflicted with upstream's own traits in 13 files and was left out of the merge. Upstream's version supersedes the trait; the coverage line would need re-applying by hand if it is wanted.
+
+## WARNING: `VICTORY_PHYSICAL_TILES=1` and a full system reset
+
+On 2026-11-30 the test Mac (M5 MacBook Air, 24 GB) reset about two and a half minutes into a run started with `VICTORY_PHYSICAL_TILES=1` added to the known-good configuration. The panic report reads "SOCD report detected: (iBoot panic)" with boot faults `wdog,reset_in_1` and no stackshot: a hardware watchdog reset with no kernel backtrace.
+
+- The switch was the only difference from the baseline run that preceded it, which had reached the in-world scene without a Rosetta error.
+- Causation is **not** proven. There is no backtrace, the run's log was lost in the reset, and the run was not repeated.
+- The switch is off by default upstream, and `docs/macos.md` records it only on an M1 Max.
+- Leave it off on this machine. Do not repeat the run to confirm the cause without accepting that it may reset the machine again and lose unsaved work.
+- Write run logs somewhere that survives a restart (for example under the checkout's git-ignored `target/`), not under `/tmp`.
+
+## Zero-copy coverage measured on 2026-11-30 (pre-merge code)
+
+A temporary frame-report line counted, at submission time, the bytes of title memory asked of zero-copy aliases against the bytes asked of host copies. With the known-good configuration (fault tracking on, both wide-store manifests, `VICTORY_FLIGHT1=1`) and default aliasing:
+
+| Measure, in-world, median of 14 five-second reports | Median | Range |
+|---|---:|---:|
+| Frame rate | 2.7 fps | 1.8–5.3 |
+| Frame time | 369 ms | 187–546 |
+| Host preparing (CPU) | 156 ms | 61–238 |
+| Title-memory copies | 48 ms, 84 MB | 20–97 ms |
+| Texture preparation | 78 ms, 23 MB | 2–208 ms |
+| Host submission-to-landing wall time ("on the GPU") | 138 ms | 93–159 |
+| Copying back | 25 ms | 12–46 |
+| Draws per frame | 3,400 | 1,219–4,682 |
+| Draws dropped without a host pipeline | 350 | 142–1,024 |
+| Title memory aliased zero-copy (live) | 4,821 MB in 9 regions | constant |
+| Title memory held as host copies (live) | 2,452 MB | 2,280–2,805 |
+| Title memory asked per frame, read in place | 0 MB | — |
+| Title memory asked per frame, through host copies | 2,568 MB | 2,037–2,815 |
+
+- The 4.8 GB of `mach_vm_remap` aliases were never what submissions asked for: 0% of the bytes asked were read in place.
+- The refreshed-copies lines showed why. The memory the GPU reads is mostly mapped section views of the title's physical pages, often shown at several addresses, and the default aliasing only remaps private `XMemVirtualAlloc` commits.
+- Most of the held copies were "loose windows" (about 1.7 GB in roughly 4,400 windows). In the pre-merge code, `shadow::loose` always made a copied host buffer and did not consult `tiled::make`, so even with physical tiles on, loose windows would not have been read in place. Whether upstream's merged code changes this has not been checked.
+- The categories overlap (copies and texture preparation are inside "preparing") and must not be summed. "On the GPU" is wall time from submission to landing, not GPU execution time.
+- The asked bytes count every range a submission names, so overlapping ranges are counted more than once; it is a volume of requests, not distinct memory.
+- The raw log for this run was lost in the reset described above. These figures were transcribed from it beforehand and cannot be re-derived.
+- One Wine diagnostic from that run recorded 8.6 GB of file-backed memory dirtied in 389 seconds and a footprint growing from 6.5 GB to 13.8 GB.
 
 ## Compatibility fix already established
 
@@ -61,6 +119,7 @@ The user's DiagnosticReports search returned no matching compiler crash report, 
 
 ## Next tasks, in order
 
+0. **Re-establish everything on the merged tree first.** Re-run `setup.sh`, confirm the patch counts and zero refusals at start-up, and treat the 2026-11-30 figures above as pre-merge only. Keep `VICTORY_PHYSICAL_TILES` off (see the warning above).
 1. **Establish a reproducible baseline.** Use the same executable hash, patch manifests, launch settings, scene and fixed observation interval. Record rendered FPS and frame-time samples, not just simulation TPS.
 2. **Synchronise the measurements.** Capture the VIctory log, process CPU/RSS, full powermetrics output and a useful process profile over the same interval. Record start/end timestamps and PIDs.
 3. **Test cold versus warm pipeline compilation.** Run once with the existing cache state, then repeat the same scene with the cache retained. Compare MTLCompilerService CPU time, pipeline creation counters, GPU residency and FPS. Do not delete caches as part of the comparison.
@@ -75,6 +134,7 @@ The user's DiagnosticReports search returned no matching compiler crash report, 
 - Preserve the tested executable SHA-256 and patch configuration during performance comparisons.
 - Do not add guessed fault RVAs or widen patching further without a reproducible fault and instruction/module attribution.
 - Do not describe the current evidence as proof that the game is GPU-bound, compiler-crashing, or memory-capacity-bound.
+- Do not describe the 2026-11-30 reset as proven to be caused by `VICTORY_PHYSICAL_TILES=1`; it is the leading suspect on timing alone.
 
 ## Relevant implementation locations
 
@@ -84,10 +144,13 @@ The user's DiagnosticReports search returned no matching compiler crash report, 
 - crates/victory-loader/src/wide.rs — wide-store validation and splitting.
 - crates/victory-loader/src/windows.rs — title-owned DLL mapping and per-image manifest application.
 - crates/victory-gpu/src/memory.rs and crates/victory-gpu/src/host.rs — title-memory shadows and host-copy preparation.
+- crates/victory-gpu/src/alias.rs — `mach_vm_remap` aliasing of private title memory, and the CPU-visible heaps behind `VICTORY_PHYSICAL_TILES`.
+- crates/victory-gpu/src/tiled.rs — title buffers read in place on physical pages (`VICTORY_PHYSICAL_TILES=1`; see the warning above).
+- crates/victory-gpu/src/backend.rs and crates/victory-metal — upstream's host traits and the Metal bridge crate.
 - crates/victory-gpu/src/shadow.rs — low-memory host-copy release/recreation.
 - crates/victory-gpu/src/texture.rs — texture preparation and staging.
 - crates/victory-gpu/src/pipeline/schedule.rs and crates/victory-gpu/src/pipeline/make.rs — asynchronous host-pipeline compilation and dropped-draw scheduling.
-- docs/backend.md — current D3D12 backend boundary and future native Metal backend work.
+- docs/backend.md — host backend traits, their status, and the Metal bridge. Rewritten upstream; re-read it after the merge.
 
 ## Privacy note
 

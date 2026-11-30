@@ -1,6 +1,6 @@
 # VIctory macOS — Rosetta runtime findings
 
-**Updated:** 2026-11-28  
+**Updated:** 2026-11-30 (section 13 added; sections 1–12 describe runs up to 2026-11-28)  
 **Platform:** Apple M5 MacBook Air, 24 GB unified memory, macOS Tahoe  
 **Game build:** 1.0.2.1  
 **Game executable SHA-256:** \`b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93\`  
@@ -433,3 +433,78 @@ A process named ReportCrash appears in the powermetrics task list at roughly 0.9
 3. Capture a useful Wine process profile over the same interval. Preserve the complete profile rather than only the first 140 lines; if stack unwinding still resolves mostly to Wine/Rosetta trampolines, use Instruments or targeted in-process markers to identify actual work.
 4. Keep GPU active residency, GPU power, CPU utilisation, pipeline creation counters, copy volume and rendered FPS in the same timestamped run. Do not infer GPU execution time from a host submission/fence wall-time field.
 5. Do not change resolution, shader implementations, memory-retention policy or patch manifests until a repeatable measurement shows which subsystem is limiting progress.
+
+---
+
+## 13. Follow-up — 2026-11-30: zero-copy coverage, a system reset, and the upstream merge
+
+This section records one further session. The canonical summary, including what to do next, is in **FINDINGS/HANDOFF.md**.
+
+### 13.1. How much title memory the GPU reads in place
+
+A temporary frame-report line was added to count, when each submission is prepared, the bytes of title memory asked of zero-copy aliases against the bytes asked of host copies. The run used the configuration of section 9 plus `VICTORY_FLIGHT1=1`, default aliasing, on the code as it stood before the upstream merge.
+
+Start-up again reported fault tracking on, 1,234 masked stores patched, 117,413 main-image wide stores split with 0 refused, and 122 DLL wide stores split with 0 refused. No `rosetta error:` line appeared in the run.
+
+In the loading screens (6–11 draws a frame) the rate was 20–30 FPS. In the world, over 14 consecutive five-second reports:
+
+| Measure | Median | Range |
+|---|---:|---:|
+| Frame rate | 2.7 FPS | 1.8–5.3 |
+| Frame time | 369 ms | 187–546 |
+| Host preparing (CPU) | 156 ms | 61–238 |
+| Title-memory copies | 48 ms, 84 MB | 20–97 ms |
+| Texture preparation | 78 ms, 23 MB | 2–208 ms |
+| Submission-to-landing wall time ("on the GPU") | 138 ms | 93–159 |
+| Copying back | 25 ms | 12–46 |
+| Draws per frame | 3,400 | 1,219–4,682 |
+| Draws dropped without a host pipeline | 350 | 142–1,024 |
+| Title memory aliased zero-copy, live | 4,821 MB in 9 regions | constant |
+| Title memory held as host copies, live | 2,452 MB | 2,280–2,805 |
+| Title memory asked per frame, read in place | 0 MB | — |
+| Title memory asked per frame, through host copies | 2,568 MB | 2,037–2,815 |
+
+Preparing-phase medians from the same reports: uploads 53 ms, heap views synced 30 ms, refreshes 29 ms, list steps 18 ms, evicting 15 ms.
+
+What this establishes:
+
+- The `mach_vm_remap` aliasing was active and covered 4.8 GB, but none of the memory that submissions asked for lay inside it.
+- The "host copies refreshed" lines named the memory actually used: mostly mapped section views of the title's physical pages, many shown at several addresses. Default aliasing remaps only private `XMemVirtualAlloc` commits, so it does not reach them.
+- About 1.7 GB of the held copies were loose windows (roughly 4,400 of them). In the pre-merge code, loose windows always received a copied host buffer.
+
+What it does not establish:
+
+- The categories overlap and must not be summed. Copies and texture preparation are parts of "preparing".
+- "On the GPU" is wall time between submission and landing. It is not GPU execution time, and section 12's low GPU residency still applies.
+- The asked bytes count each range a submission names, so overlapping ranges are counted more than once.
+- It was one run of one scene. The raw log was lost (13.2); the figures above were transcribed from it beforehand.
+- The frame rate here is lower than the roughly 4 FPS reported in section 6. The two were different sessions and are not a controlled comparison.
+
+### 13.2. System reset during a `VICTORY_PHYSICAL_TILES=1` run
+
+The same scene was then started with `VICTORY_PHYSICAL_TILES=1` added, to see how much memory that opt-in path would move in place. About two and a half minutes in, the Mac reset.
+
+- Panic report: "SOCD report detected: (iBoot panic)", boot faults `wdog,reset_in_1`, no stackshot. This is a hardware watchdog reset; there is no kernel backtrace.
+- The switch was the only change from the run in 13.1.
+- The cause is not proven. The run's log was lost with the reset and the run was not repeated.
+- Upstream leaves the switch off by default, and `docs/macos.md` records it only on an M1 Max.
+
+The switch should stay off on this machine. No coverage figure exists for it here.
+
+A separate Wine diagnostic from the 13.1 run, unrelated to the reset, recorded 8.6 GB of file-backed memory dirtied in 389 seconds and the Wine footprint growing from 6.5 GB to 13.8 GB.
+
+### 13.3. Upstream merge
+
+The fork's `main` was merged with upstream `main` (235 commits, no conflicts) and pushed as `d55ca7d`.
+
+- The merged tree builds. The GPU crate's tests, with the physical-tiles tests skipped, gave 854 passed, 1 failed, 45 ignored; the one failure passed three times out of three when run alone.
+- Upstream's `docs/backend.md` now lists host traits for commands, compute, textures, graphics, render targets and presentation, an in-place title-buffer API with residency marked done, a `victory-metal` crate bridging to Metal, and GPU texture detiling as still to come. None of this was exercised here.
+- The game has not been run on the merged tree. Sections 1–13.2 all describe pre-merge code, and source locations in section 11 may have moved.
+- `setup.sh` has not been re-run since the merge.
+
+### 13.4. Corrections to earlier sections
+
+- Section 7, lead 4 ("memory pressure remains present"): the 13.1 run showed host copies of 2.3–2.8 GB held live and a 13.8 GB footprint. This is more evidence that copy volume matters, but still not a measured contribution to frame time.
+- Section 10, item 6 ("avoid premature tuning"): still stands. The 13.2 reset is an example of what an unmeasured switch change can cost.
+- "Investigation source revision" at the top of this file refers to the runs of sections 1–12. The 13.1 run was on fork commit `b7ee975` plus the temporary coverage line.
+
