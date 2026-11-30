@@ -12,7 +12,7 @@ Every figure below is marked **measured in game**, **measured in a benchmark** (
 4. **Store-site instrumentation is feasible but is a correctness tool, not a speed one.** The patching machinery exists; the six sites are not recorded anywhere in this repository; a hook would cost about 0.2 to 0.8 ms a frame (estimated from the measured mark cost). Its real value is that it would see writes to entries no bound table covers, which heap-indexing shaders read and which today's check misses by design.
 5. **`miss_uncacheable` is not a cache failure.** It is the label the quick path's mirrors are counted under: 54,664 a frame against 54,512 quick mirrors (measured in game).
 6. **A correctness trap found on the way:** "skip the mark if the bit is already set" (the natural way to coalesce repeated writes) can lose a store: on arm64 with relaxed ordering it did in 3 benchmark runs of 5. The mark must be an unconditional locked instruction, placed after the store.
-7. **The fix that the measurements did support is built:** `BAREMETAL_MIRROR_CACHE_KEEP=1` (below) stops the mirror cache being emptied at every pool-table change, the cause of about 4,000 decodes a frame. Not yet measured in the game.
+7. **The fix that the measurements did support is built and measured:** `BAREMETAL_MIRROR_CACHE_KEEP=1` (below) stops the mirror cache being emptied at every pool-table change. In an off, on, on, off set in the game it takes the frame from 268 to 252 ms (6 %) and the mirror path from 52.9 to 45.8 ms; the picture looked fine to the owner.
 8. **No dirty-tracking prototype was built**, because the evidence does not support one for speed. What was built instead is the measuring tool that was missing: `BAREMETAL_TRACE_MIRROR_COST=1`, which times the pieces of the mirror path from inside the process (a sampler may not be attached to a game run), with a test, and a benchmark that models the measured frame.
 
 ## Run E1: the split measured in the game (2026-11-30, 22:57:59 to 23:01:07 UTC)
@@ -75,7 +75,7 @@ The cost trace with its second line (binary from `b2cc6763`), no frame-time trac
 - **Why they are gone (read in the code, then reproduced):** `NativeHost::refresh_spans`, which starts every `execute`, drops *every* snapshot made under an earlier pool-table generation as soon as the generation moves. The world changes the pool table about twice a frame (streaming), with no pool released, so about twice a frame the whole working set (3,133 records) is thrown away and decoded again on next use. `world_mix_mirror_benchmark` with two unrelated pool-table changes a frame reproduces the game's signature: 1,678 texture and 2,800 typed decodes a frame with no snapshot.
 - **The frame-time trace's "stale" and "cold" labels** (2,437 and 2,061 in E2) are history, not cause: "stale" means the record's snapshot was dropped at some earlier time.
 
-## The prototype: `BAREMETAL_MIRROR_CACHE_KEEP=1` (built, tested, not yet measured in the game)
+## The prototype: `BAREMETAL_MIRROR_CACHE_KEEP=1` (built, tested; the A/B is the next section)
 
 A pool-table change drops only the snapshots it can have touched. Kept, and stamped with the new generation:
 
@@ -87,8 +87,27 @@ Everything else is dropped as before: views through spans, null views left for g
 - **Off by default**, experimental, in the registry and the docs; the existing behaviour is the reference path.
 - **Tests:** `a_pool_change_keeps_the_snapshots_it_cannot_have_touched` (what is kept and what is not, and after a pool release nothing), and `kept_snapshots_match_the_dropping_host_through_random_changes`: a keeping host against a dropping one over the same records through 2,500 random steps of writes, remaps, unmaps, pool releases and buffer and texture changes, with the same backend entries and details, stamps, retries and per-entry notes after every step. Both tests fail when the rule is broken on purpose (keeping every buffer view; not re-signing), so they have teeth. Suite: 899 passed one at a time; both clippy lints and the policy check clean.
 - **Benchmark (native, fake backend, two pool-table changes a frame):** 10.87 ms a frame without the switch, 8.70 ms with it (20 % less); decodes fall from about 4,500 to about 550 a frame.
-- **Expected in the game (estimate):** if the 4,000 decodes become replays, about 9 of E1's 34.6 ms (4,070 x (2.6 us mean - 0.25 us)), about 4 % of the frame. Typed views made by the backend (1,013 a frame) should fall too. *Unproven until the A/B.*
+- **Expected in the game (the estimate made before the A/B):** if the 4,000 decodes become replays, about 9 of E1's 34.6 ms, about 4 % of the frame. The A/B found fewer decodes gone (about 1,170 of 3,990, the dear ones) and more frame time (6 %).
 - **What it does not prove:** that a texture's registration always changes when what the entry must show changes. That is the one assumption (stated in the code); the picture has to be watched with the switch on.
+
+## The A/B in the game: `BAREMETAL_MIRROR_CACHE_KEEP=1` (2026-11-30, 23:36 to 23:56 UTC)
+
+Four runs one after another, off, on, on, off, the same binary (`35964642`), the usual recipe with the cost trace on and no frame-time trace, prologue cell, standing still, a 3-minute window each; three ambient passes encoded in every run. Logs: `runs/20261130-233423-gtxjH3` (K1), `-234024-tHZBBn` (K2), `-234552-Y8Po1E` (K3), `-235129-XlokAu` (K4).
+
+| Run | Switch | Frame, median (mean) | Frames in 3 min | Mirror path a frame | Texture decodes | Typed decodes | Snapshots kept / dropped a frame |
+|---|---|---:|---:|---:|---:|---:|---:|
+| K1 | off | 269 ms (273) | 576 | 54.2 ms | 1,802 at 4.7 us = 8.5 ms | 2,155 at 2.0 us = 4.4 ms | 0 / 2,426 |
+| K2 | on | 250 ms (254) | 640 | 46.5 ms | 1,088 at 1.2 us = 1.4 ms | 1,746 at 1.8 us = 3.2 ms | 7,497 / 27 |
+| K3 | on | 255 ms (258) | 640 | 45.0 ms | 1,074 at 1.1 us = 1.2 ms | 1,742 at 2.0 us = 3.4 ms | 7,718 / 22 |
+| K4 | off | 267 ms (277) | 576 | 51.5 ms | 1,866 at 4.5 us = 8.4 ms | 2,163 at 2.2 us = 4.8 ms | 0 / 2,489 |
+
+- **Frame time: 268 ms off against 252 ms on (medians), 16 ms or 6 % less; by the means 275 against 256, 19 ms or 7 % less.** Each neighbouring pair agrees (K1 to K2: 19 ms; K4 against K3: 12 ms), and the two off runs and the two on runs each sit within 5 ms of each other, so heat did not make this.
+- **The mirror path: 52.9 ms off against 45.8 ms on, 7.1 ms or 13 % less.** The decodes fall from about 3,990 to about 2,825 a frame. The ones that went were the dear ones: a texture decode falls from 4.6 us to 1.2 us on average, and texture decoding from 8.5 ms a frame to 1.3.
+- **The frame gains more than the path** (16 to 19 ms against 7): what else the switch saves was not measured here. The typed buffer views the backend makes for kept snapshots (`materialize_typed_buffers`, outside `remirror_tables`) are the likely part.
+- **What is left:** about 1,030 texture and 1,650 typed decodes a frame still find no snapshot with the switch on. They are cheap texture mirrors (1.2 us: likely the kinds that end without a snapshot, a null or covered texture) and typed views that are new every frame or not cacheable. Not looked into yet.
+- **Picture (the owner, runs K2 and K3):** looked fine.
+- **Failed mirrors** are as rare with the switch as without (a sampled one in 5 of K3's 11 lines and in 5 of K4's 10, none in K1 or K2).
+- The Mac was warm throughout (E1, cool, was 215 ms with the same switches as K1 and K4).
 
 ## 1. The pipeline as it is, and where it spends
 
