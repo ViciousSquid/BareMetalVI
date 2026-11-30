@@ -24,7 +24,8 @@ work alone (upstream #537): the time and count of table remirrors and of
 mirrors, tables scanned and skipped as clean, and the mirror cache's misses.
 With BAREMETAL_TRACE_DESCRIPTORS=1 a third line gives the window's
 `descriptor remirror` lines (one every 64 frames) as figures a frame: entries
-checked, mirrored again and why, and how those mirrors ended. The trace has a
+checked, mirrored again and why, and how those mirrors ended, and a fourth
+splits the checked tables by what is known of their shader stages. The trace has a
 cost of its own: take frame times from a run without it.
 """
 import re
@@ -42,6 +43,8 @@ REMIRROR = re.compile(
     r"(\d+) submissions, most in one (\d+); why: (.*?); mirrors: (\d+) made, (\d+) put off, (\d+) failed; "
     r"reads failed: (\d+);.*?past the shaders' bound: (\d+) tables, (\d+) entries checked, (\d+) mirror attempts"
 )
+STAGES = re.compile(r"by shader stages \([^)]*\): (.*?); by heap")
+STAGE = re.compile(r"([a-z][a-z ]*?) (\d+)/(\d+)/(\d+)/(\d+)(?:, |$)")
 WHY = re.compile(r"([a-z][a-z ]*?) (\d+)(?:, |$)")
 
 
@@ -63,7 +66,8 @@ def window(path):
                 giveups += 1
             m = REMIRROR.search(line)
             if m:
-                trace.append(m.groups())
+                by = STAGES.search(line)
+                trace.append(m.groups() + (by.group(1) if by else "",))
                 continue
             if "frame time: wall=" in line:
                 bm.append({k: float(v) for k, v in FIELD.findall(line.split("frame time:", 1)[1])})
@@ -123,6 +127,22 @@ for path in sys.argv[1:]:
                 f"most in one {max(int(t[4]) for t in trace)}  past the shaders' bound: {tot(10)} tables, "
                 f"{tot(11)} entries, {tot(12)} attempts in the window"
             )
+            stages = {}
+            for t in trace:
+                for name, *nums in STAGE.findall(t[13]):
+                    row = stages.setdefault(name, [0, 0, 0, 0])
+                    for i, n in enumerate(nums):
+                        row[i] += int(n)
+            if stages:
+                print(
+                    "  by shader stages, a frame (tables, checked, mirrored again, of those past the placed entries): "
+                    + ", ".join(
+                        f"{name} {per(r[0]):.0f}/{per(r[1]):.0f}/{per(r[2]):.0f}/{per(r[3]):.0f} "
+                        f"({100 * r[2] / max(again, 1):.1f}% of mirrors)"
+                        for name, r in sorted(stages.items(), key=lambda kv: -kv[1][2])
+                        if r[0]
+                    )
+                )
     elif vic:
         m = lambda i: st.median(r[i] for r in vic)
         ms = sorted(r[1] for r in vic)

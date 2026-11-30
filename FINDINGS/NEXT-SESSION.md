@@ -64,6 +64,8 @@ Extra `BAREMETAL_*` variables in the environment pass through. Warm caches: a ru
 
 The coordinator (Discord #dev-chat) gave the owner upstream issue #537: about 80k descriptor entries mirrored again a frame, `remirror` 43–56 ms and `mirror` 20–32 ms of a frame here. Claimed on the issue (https://github.com/BareMetalVI/BareMetalVI/issues/537#issuecomment-7291338020); buddybot89 had asked for it earlier and keeps #536. **Progress goes in the Discord #dev-logs thread "Task: CPU bottleneck"** (what you are on, before/after numbers, PR links), code as a draft PR against upstream `main` with `Refs #537`, opened at the first code commit (the PR fork `ViciousSquid/BareMetalVI-pr` does not exist yet: creating it needs the owner's yes).
 
+The coordinator confirmed the claim and the method (compare only runs side by side on this fanless Mac) and set the terms for the fix: **behind a new `BAREMETAL_*` switch, off by default, in the registry (`crates/baremetal-core/src/switches/list.rs`, `cargo xtask switches` rewrites `docs/switches.md`), and before/after numbers posted in the thread with the draft PR link (`Refs #537`).**
+
 Work branch: `claude/cpu-bottleneck-descriptor-writes-20afd0` (`main` + upstream `main` `1d71c093`). Measure with `BAREMETAL_TRACE_DESCRIPTORS=1 FINDINGS/scripts/bench.sh <label>`; `window.sh` prints the descriptor figures. State and numbers: README's investigation log, "#537, descriptor writes".
 
 ## Speed lead: texture polling (2026-11-30 night)
