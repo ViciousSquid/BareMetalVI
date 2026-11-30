@@ -71,11 +71,50 @@ pub(super) struct CachedMirror<E> {
     /// The view-stride table's minimum LOD clamp word (`descriptors::min_lod_word`).
     min_lod: u32,
     address: [u32; 8],
+    /// Kept across a pool-table change ([`Self::restamp`]) with a followed range: the signature
+    /// of the mappings under it is taken again before the next replay, since a mapping cut
+    /// beside the view changes it though the view's own pages did not move.
+    resign: bool,
 }
 
 impl<E> CachedMirror<E> {
     pub(super) fn current_memory(&self, memory: u64) -> bool {
         self.stamp.fixed_null || self.stamp.memory == memory
+    }
+
+    /// Whether no change of the pool table over `changed` (title ranges, merged and sorted, as
+    /// [`super::super::memory::PoolTable::changed_since`] gives them) can have changed what the
+    /// record decodes to. Only two kinds are judged, the rest count as touched:
+    /// - a buffer view over title memory in one pool run or a wrap (its followed range is kept
+    ///   with the snapshot): untouched when no changed range reaches the view's range, rounded
+    ///   out to the title's 64 KiB pages as [`NativeHost::refresh_spans`] rounds;
+    /// - a view of one registered texture: its decode reads the texture the host registered
+    ///   under the view's resource and never the pool table, and the stamp's resource version
+    ///   says when that registration changes.
+    ///
+    /// A view through a span, a null view left for a gap, and a view that names no single
+    /// resource are not judged.
+    pub(super) fn untouched(&self, changed: &[(usize, usize)]) -> bool {
+        if self.span.is_some() {
+            return false;
+        }
+        match (self.title, self.image) {
+            (Some((addr, len, Some(_))), _) => {
+                const PAGE: u64 = 1 << 16;
+                let start = (addr & !(PAGE - 1)) as usize;
+                let end = (addr.saturating_add(len).saturating_add(PAGE - 1) & !(PAGE - 1)) as usize;
+                let i = changed.partition_point(|&(_, changed_end)| changed_end <= start);
+                changed.get(i).is_none_or(|&(changed_start, _)| changed_start >= end)
+            }
+            (None, Some(_)) => self.stamp.resources.is_some(),
+            _ => false,
+        }
+    }
+
+    /// The snapshot holds for pool-table generation `memory` too ([`Self::untouched`]).
+    pub(super) fn restamp(&mut self, memory: u64) {
+        Rc::make_mut(&mut self.stamp).memory = memory;
+        self.resign = self.title.is_some();
     }
 }
 
@@ -102,6 +141,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.note_cache_removal(record, false);
             cache.remove(&record);
             return Err(Miss::Stale);
+        }
+        if c.resign {
+            // What a decode would note of the view now; no mapping under it: decode after all.
+            if let Some((addr, len, _)) = c.title {
+                let Some(signature) = self.alias_signature(addr, len) else {
+                    self.note_cache_removal(record, false);
+                    cache.remove(&record);
+                    return Err(Miss::Stale);
+                };
+                c.title = Some((addr, len, Some(signature)));
+            }
+            c.resign = false;
         }
         self.observe_cache_record(record);
         super::super::mirror_cost::note_replayed();
@@ -171,6 +222,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             stride: self.stride_word(Some(view)),
             min_lod: super::super::descriptors::min_lod_word(view, &self.resources.borrow()),
             address: self.address_words(Some(view)),
+            resign: false,
         };
         let mut cache = self.mirror_cache.borrow_mut();
         // A fixed bound on retained allocations as well as CPU metadata. Resetting on overflow

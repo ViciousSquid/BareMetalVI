@@ -155,6 +155,9 @@ static PUT_OFF: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static GENERATIONS: AtomicU64 = AtomicU64::new(0);
 static RELEASES: AtomicU64 = AtomicU64::new(0);
 static LAST_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Snapshots a pool-table change kept (`BAREMETAL_MIRROR_CACHE_KEEP`) and dropped.
+static KEPT: AtomicU64 = AtomicU64::new(0);
+static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Sampled pieces since the last log line: how many, and their nanoseconds (clock cost taken off).
 static COUNT: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
@@ -245,6 +248,15 @@ pub(crate) fn generation(generation: u64) {
     }
 }
 
+/// A change of the pool table kept `kept` snapshots of the mirror cache and dropped `dropped`.
+#[inline]
+pub(crate) fn purged(kept: u64, dropped: u64) {
+    if on() {
+        KEPT.fetch_add(kept, Relaxed);
+        DROPPED.fetch_add(dropped, Relaxed);
+    }
+}
+
 /// The host found pools released since it last looked (it then purges the mirror cache).
 #[inline]
 pub(crate) fn released() {
@@ -272,9 +284,11 @@ pub(crate) fn whys(frames: u64) -> String {
     let frames = frames.max(1) as f64;
     let a_frame = |n: u64| (n * EVERY) as f64 / frames;
     let mut parts = vec![format!(
-        "generations={:.1} releases={:.2}",
+        "generations={:.1} releases={:.2} snapshots_kept={:.0} snapshots_dropped={:.0}",
         GENERATIONS.swap(0, Relaxed) as f64 / frames,
-        RELEASES.swap(0, Relaxed) as f64 / frames
+        RELEASES.swap(0, Relaxed) as f64 / frames,
+        KEPT.swap(0, Relaxed) as f64 / frames,
+        DROPPED.swap(0, Relaxed) as f64 / frames
     )];
     for (group, name) in GROUPS.iter().enumerate() {
         let counts: Vec<String> = Why::ALL

@@ -212,6 +212,9 @@ pub use mirror_cache::DescriptorBackend;
 pub struct NativeHost<B: DescriptorBackend> {
     pub backend: B,
     cache_mirrors: bool,
+    /// `BAREMETAL_MIRROR_CACHE_KEEP=1` (#537): a change of the pool table drops only the cached
+    /// snapshots it can have touched ([`Self::refresh_spans`]), not all of them.
+    cache_keep: bool,
     fast_buffers: bool,
     /// Heap buffer views one pool run holds are followed when the title's pages under them
     /// change ([`Self::follow_title_pages`]), unless `BAREMETAL_FOLLOW_POOL_VIEWS=0`.
@@ -696,9 +699,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// A host over a pool table the pool observer already feeds.
     pub fn with_memory(backend: B, memory: Arc<PoolTable>) -> Self {
+        let cache_keep = baremetal_core::env_flag("BAREMETAL_MIRROR_CACHE_KEEP", false);
+        if cache_keep {
+            tracing::info!("the mirror cache keeps the snapshots a pool-table change cannot have touched (BAREMETAL_MIRROR_CACHE_KEEP=1)");
+        }
         NativeHost {
             backend,
             cache_mirrors: std::env::var_os("BAREMETAL_MIRROR_CACHE").is_none_or(|v| v != "0"),
+            cache_keep,
             mirror_cache: RefCell::default(),
             mirror_cache_limit: std::env::var("BAREMETAL_MIRROR_CACHE_LIMIT").ok().and_then(|n| n.parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(mirror_cache::CACHE_LIMIT),
             mirror_misses: RefCell::default(),
@@ -1221,11 +1229,33 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if since == generation {
             return;
         }
+        // A snapshot holds what its record decoded to under the pool table of its generation, so
+        // every one from an earlier generation goes: in the steady world the table changes about
+        // twice a frame, and each time the frame's whole working set (about 3,000 views) was
+        // decoded again, a third of `remirror_tables`' time (#537). With
+        // `BAREMETAL_MIRROR_CACHE_KEEP=1` the ones the change cannot have touched stay, stamped
+        // with this generation ([`mirror_cache::CachedMirror::untouched`]): the ranges that
+        // changed since the last look come from the pool table's log. All go as before when the
+        // log does not reach back that far, or while a released pool is still to be forgotten
+        // ([`Self::forget_released`] then drops what names its buffers).
+        let changed = (self.cache_keep && since < generation && !self.memory.released_pending())
+            .then(|| self.memory.changed_since(since))
+            .flatten();
+        let (mut kept, mut dropped) = (0u64, 0u64);
         self.mirror_cache.borrow_mut().retain(|record, c| {
-            let keep = c.current_memory(generation);
+            let mut keep = c.current_memory(generation);
+            if !keep
+                && let Some(changed) = &changed
+                && c.untouched(changed)
+            {
+                c.restamp(generation);
+                (keep, kept) = (true, kept + 1);
+            }
+            dropped += u64::from(!keep);
             self.note_cache_removal(*record, keep);
             keep
         });
+        super::mirror_cost::purged(kept, dropped);
         // The spans whose range is mapped differently now (their buffers show the old pages).
         let mut stale: Vec<(usize, usize)> = Vec::new();
         let mut versions: HashMap<(usize, usize), u64> = HashMap::new();

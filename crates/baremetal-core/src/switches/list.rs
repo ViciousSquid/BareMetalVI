@@ -273,6 +273,8 @@ super::switches! {
         "0 mirrors each descriptor of a range one at a time instead of as a batch";
     MIRROR_CACHE: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 disables the bounded descriptor-content cache, so each changed slot is decoded again";
+    MIRROR_CACHE_KEEP: Bool = "off", Gpu, Experimental, Number,
+        "1: a pool-table change drops only the cached descriptor snapshots it can have touched, not all";
     MIRROR_CACHE_LIMIT: Int = "8192", Gpu, Experimental, Value,
         "Entries in the descriptor-content cache; unset, 0 or not a number gives 8192";
     MIRROR_DEFER: Bool = "on", Gpu, KillSwitch, UnlessZero,

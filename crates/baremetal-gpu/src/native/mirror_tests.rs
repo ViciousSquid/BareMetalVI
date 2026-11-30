@@ -363,13 +363,220 @@ fn the_cost_trace_counts_each_mirror_by_its_kind() {
     assert!(line.contains(" image_cold=16 ") && line.ends_with(" replay_hit=16"), "{line}");
 }
 
+/// A typed (4-byte structured) view of title memory at `address`: the general path, cached.
+fn placed_typed(address: u64) -> crate::descriptor::View {
+    let mut res = [0; 14];
+    res[0] = 1;
+    let mut d = [0; 16];
+    (d[1], d[6], d[7], d[10], d[11]) = (1, 8, 4, address as u32, (address >> 32) as u32);
+    crate::descriptor::View::Placed(false, res, d)
+}
+
+/// `BAREMETAL_MIRROR_CACHE_KEEP` (#537): a change of the pool table drops the snapshots of views
+/// over the ranges it changed and keeps the others, a texture view's among them, so their records
+/// replay in fresh entries; without the switch every one is decoded again. A released pool drops
+/// them all either way.
+#[test]
+fn a_pool_change_keeps_the_snapshots_it_cannot_have_touched() {
+    use crate::descriptor::View;
+    const A: u64 = 0x7000_0000;
+    const B: u64 = 0x7100_0000;
+    const TEXTURE: usize = 0x5000_0050;
+    let pools = [
+        PoolInfo { id: 1, base: 0x3000_0000, len: 0x40000, memory_entry: None },
+        PoolInfo { id: 2, base: 0x3100_0000, len: 0x40000, memory_entry: None },
+        PoolInfo { id: 3, base: 0x3200_0000, len: 0x40000, memory_entry: None },
+    ];
+    let mut records = vec![0u32; 96 * 8];
+    let start = records.as_mut_ptr() as u64;
+    // A texture view, a view of A's first pages, one of A's third 64 KiB, one of B.
+    crate::descriptor::record(start, View::Shader(TEXTURE, None));
+    crate::descriptor::record(start + 32, placed_typed(A + 0x1000));
+    crate::descriptor::record(start + 64, placed_typed(A + 0x20000));
+    crate::descriptor::record(start + 96, placed_typed(B + 0x2000));
+    // The title copies the four records to fresh entries: `to` is the first.
+    let copy = |records: &mut Vec<u32>, to: usize| {
+        for i in 0..4 {
+            let record: [u32; 3] = records[i * 8..][..3].try_into().unwrap();
+            records[(to + i) * 8..][..3].copy_from_slice(&record);
+        }
+    };
+    let mut entries = Vec::new();
+    for keep in [true, false] {
+        let mut h = NativeHost::new(Recording::default());
+        (h.cache_keep, h.cache_mirrors) = (keep, true);
+        h.memory.mapped(A as usize, 0x40000, &pools[0], 0);
+        h.memory.mapped(B as usize, 0x40000, &pools[1], 0);
+        let texture = h.texture(&TextureDesc::d2(Format::Rgba8Unorm, 8, 8)).unwrap();
+        h.register_texture(TEXTURE, &texture);
+        let heap = h.heap(HeapKind::Resource, start, 96).unwrap();
+        let check = |at: usize| {
+            let (writes, replays) = (h.backend.writes.get(), h.backend.replays.get());
+            h.refresh_spans();
+            h.forget_released();
+            h.remirror_tables(&[Some(Root::Table(heap.clone(), at))], None);
+            // Entries written, and how many of those from a snapshot.
+            (h.backend.writes.get() - writes, h.backend.replays.get() - replays)
+        };
+        assert_eq!(check(0), (4, 0), "keep {keep}: four records decoded");
+        // B goes to another pool, and so does A's third 64 KiB (which cuts A's one mapping).
+        h.memory.mapped(B as usize, 0x40000, &pools[2], 0);
+        h.memory.mapped(A as usize + 0x20000, 0x10000, &pools[2], 0x30000);
+        copy(&mut records, 16);
+        assert_eq!(check(16), (4, if keep { 2 } else { 0 }), "keep {keep}: the texture and A's first pages replay");
+        {
+            let entry = |i: usize| heap.heap.borrow()[&i];
+            assert_eq!(entry(17), (pools[0].base + 0x1000, entry(1).1));
+            assert_eq!(entry(18), (pools[2].base + 0x30000, entry(2).1));
+            assert_eq!(entry(19), (pools[2].base + 0x2000, entry(3).1));
+            assert_eq!(entry(16), entry(0));
+            // What a later look at the title's pages compares: the signature as it is now.
+            let noted = heap.title_views.borrow().get(&17).copied().unwrap();
+            assert_eq!(noted, (A + 0x1000, noted.1, h.alias_signature(A + 0x1000, noted.1)));
+        }
+        // Nothing changed since: every record replays in both.
+        copy(&mut records, 32);
+        assert_eq!(check(32), (4, 4), "keep {keep}");
+        // A pool released: nothing is kept.
+        h.memory.pool_released(&pools[1]);
+        copy(&mut records, 48);
+        assert_eq!(check(48), (4, 0), "keep {keep}: all decoded after a release");
+        entries.push((0..96).map(|i| heap.heap.borrow().get(&i).copied()).collect::<Vec<_>>());
+        records[16 * 8..].fill(0);
+    }
+    assert_eq!(entries[0], entries[1]);
+}
+
+/// `BAREMETAL_MIRROR_CACHE_KEEP`: a host that keeps untouched snapshots against one that drops
+/// them all at every pool-table change, over the same title records through random record
+/// writes, remaps, unmaps, pool releases and buffer and texture changes: after every step the
+/// same backend entries with their details, stamps, pending retries and per-entry notes. And the
+/// keeping host does replay where the other decodes.
+#[test]
+fn kept_snapshots_match_the_dropping_host_through_random_changes() {
+    use crate::descriptor::View;
+    const N: usize = 300;
+    const A: u64 = 0x7000_0000;
+    const B: u64 = 0x7100_0000;
+    const BUFFER: usize = 0x5000_0110;
+    const TEXTURES: [usize; 2] = [0x5000_0120, 0x5000_0130];
+    let pools = [
+        PoolInfo { id: 1, base: 0x3000_0000, len: 0x40000, memory_entry: None },
+        PoolInfo { id: 2, base: 0x3100_0000, len: 0x40000, memory_entry: None },
+        PoolInfo { id: 3, base: 0x3200_0000, len: 0x40000, memory_entry: None },
+    ];
+    let mut records = vec![0u32; N * 8];
+    let start = records.as_mut_ptr() as u64;
+    // The records the title copies from: general-path views that repeat, and a few quick ones.
+    let mut views = vec![View::Shader(TEXTURES[0], None), View::Shader(TEXTURES[1], None), View::Shader(BUFFER, None), View::Constant(0, 256)];
+    for offset in [0u64, 0x1000, 0xf000, 0x10000, 0x1ff00, 0x25000, 0x3f000] {
+        views.extend([placed_typed(A + offset), placed_typed(B + offset), View::Constant(A + offset, 256)]);
+    }
+    let mut staging = vec![[0u32; 3]; views.len()];
+    for (i, view) in views.into_iter().enumerate() {
+        crate::descriptor::record(staging.as_mut_ptr().wrapping_add(i) as u64, view);
+    }
+    let hosts: Vec<_> = [true, false].into_iter().map(|keep| {
+        let mut h = NativeHost::new(Recording::default());
+        (h.cache_keep, h.cache_mirrors, h.dense_entries, h.fast_buffers, h.table_clean) = (keep, true, true, true, true);
+        h.backend.capture_details.set(true);
+        let heap = h.heap(HeapKind::Resource, start, N).unwrap();
+        h.memory.mapped(A as usize, 0x40000, &pools[0], 0);
+        h.memory.mapped(B as usize, 0x40000, &pools[1], 0);
+        h.register_buffer(BUFFER, A + 0x1000, 4096);
+        for key in TEXTURES {
+            let texture = h.texture(&TextureDesc::d2(Format::Rgba8Unorm, 8, 8)).unwrap();
+            h.register_texture(key, &texture);
+        }
+        (h, heap)
+    }).collect();
+    let state = |(h, heap): &(NativeHost<Recording>, Rc<NativeHeap<Recording>>)| {
+        let id = &heap.heap as *const _ as usize;
+        let pending = heap.typed_pending.borrow();
+        (0..N).map(|i| (
+            // Host-made buffers (the null view) by one name: each host has its own.
+            heap.heap.borrow().get(&i).map(|&(p, n)| {
+                let named = n >= u32::MAX - 1 || (0x3000_0000..0x3300_0000).contains(&p);
+                (if named { p } else { 1 }, n)
+            }),
+            h.backend.details.borrow().get(&(id, i)).copied(),
+            heap.mirrored.borrow().get(&i).cloned(),
+            heap.pending_mirror.borrow().get(&i).copied(),
+            heap.title_views.borrow().get(&i).copied(),
+            heap.spanned.borrow().get(&i).copied(),
+            heap.unmapped.borrow().contains_key(&i),
+            (pending.contains(i), pending.is_explicit(i)),
+            heap.shown(i),
+        )).collect::<Vec<_>>()
+    };
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed as usize
+    };
+    for step in 0..2500 {
+        let (first, run) = (next() % N, next() % 3 != 0);
+        for k in 0..1 + next() % 12 {
+            let i = if run { (first + k) % N } else { next() % N };
+            let words = match next() % 12 {
+                0 => [0xdead_beef, 1, 2],
+                1 => [0; 3],
+                _ => staging[next() % staging.len()],
+            };
+            records[i * 8..][..3].copy_from_slice(&words);
+        }
+        // The title's world moves about one step in three.
+        let (change, chunk) = (next() % 24, next() % 4 * 0x10000);
+        let (table, width) = (next() % N, 1 + next() % 40);
+        for (h, heap) in &hosts {
+            match change {
+                0 => h.memory.mapped(B as usize + chunk, 0x10000, &pools[2], chunk),
+                1 => h.memory.mapped(B as usize + chunk, 0x10000, &pools[1], chunk),
+                2 => h.memory.unmapped(A as usize + chunk, 0x10000),
+                3 => h.memory.mapped(A as usize + chunk, 0x10000, &pools[0], chunk),
+                4 => h.forget_resource(BUFFER),
+                5 => h.register_buffer(BUFFER, A + 0x1000 + (step as u64 % 4) * 256, 4096),
+                6 => {
+                    let texture = h.texture(&TextureDesc::d2(Format::Rgba8Unorm, 8, 8)).unwrap();
+                    h.register_texture(TEXTURES[step % 2], &texture);
+                }
+                7 if step % 5 == 0 => {
+                    h.memory.pool_released(&pools[2]);
+                    h.memory.mapped(B as usize, 0x40000, &pools[1], 0);
+                }
+                _ => {}
+            }
+            // As `execute` starts a submission.
+            h.refresh_spans();
+            h.follow_title_pages();
+            h.forget_released();
+            h.prep_scope.set(h.prep_scope.get() + 1);
+            let _scope = h.clean_tables.begin(true);
+            let binding = Binding { table_entries: vec![(0, width)], ..Binding::default() };
+            for _ in 0..2 {
+                h.remirror_tables(&[Some(Root::Table(heap.clone(), table))], Some(&binding));
+            }
+        }
+        let (kept, dropped) = (state(&hosts[0]), state(&hosts[1]));
+        if let Some(i) = (0..N).find(|&i| kept[i] != dropped[i]) {
+            panic!("step {step} (change {change}): entry {i} of the keeping host differs:\n{:?}\n{:?}", kept[i], dropped[i]);
+        }
+    }
+    let (kept, dropped) = (hosts[0].0.backend.replays.get(), hosts[1].0.backend.replays.get());
+    assert!(kept > dropped + 500, "the keeping host must replay where the other decodes: {kept} against {dropped}");
+}
+
 /// The steady world's descriptor work a frame, in the mix measured on an M5 Air (#537): about
 /// 9,400 tables checked over 16 entries, 8 of them fresh records in a ring heap: half plain buffer
 /// views (the quick path), a fifth bytes that are no view, the rest views the general path
 /// writes (typed buffer views, textures, the null view) drawn from about 3,000 that repeat, so
-/// most replay from the mirror cache. The title's stores are plain copies of records made before
-/// the timed part. `BENCH_FRAMES` sets the frames timed (8); with `BAREMETAL_TRACE_MIRROR_COST=1`
-/// the cost trace's line is printed too (and its clock reads are in the time).
+/// most replay from the mirror cache. The pool table changes twice a frame over a range no view
+/// is in (`BENCH_POOL_CHANGES`), and the frame is timed without and with
+/// `BAREMETAL_MIRROR_CACHE_KEEP`. The title's stores are plain copies of records made before the
+/// timed part. `BENCH_FRAMES` sets the frames timed (8); with `BAREMETAL_TRACE_MIRROR_COST=1` the
+/// cost trace's lines are printed too (and its clock reads are in the time).
 #[test]
 #[ignore = "CPU benchmark: run --release --ignored --nocapture"]
 fn world_mix_mirror_benchmark() {
@@ -381,8 +588,13 @@ fn world_mix_mirror_benchmark() {
     const GENERAL: usize = 3_000;
     const A: u64 = 0x7000_0000;
     let frames: usize = std::env::var("BENCH_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+    // The pool table changes this often a frame over a range no view is in (the world streams):
+    // without `BAREMETAL_MIRROR_CACHE_KEEP` each change drops every snapshot.
+    let changes: usize = std::env::var("BENCH_POOL_CHANGES").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+    for keep in [false, true] {
     let mut h = NativeHost::new(Recording::default());
-    (h.dense_entries, h.record_loads, h.fast_buffers, h.cache_mirrors, h.table_clean) = (true, true, true, true, true);
+    (h.dense_entries, h.record_loads, h.fast_buffers, h.cache_mirrors, h.table_clean, h.cache_keep) = (true, true, true, true, true, keep);
+    let elsewhere = PoolInfo { id: 2, base: 0x4000_0000, len: 0x20000, memory_entry: None };
     let pool = PoolInfo { id: 1, base: 0x3000_0000, len: BUFFERS * 256, memory_entry: None };
     h.memory.mapped(A as usize, pool.len, &pool, 0);
     let mut records = vec![0u32; SLOTS * 8];
@@ -424,7 +636,12 @@ fn world_mix_mirror_benchmark() {
     for frame in 0..frames + 2 {
         let (before, writes) = (Instant::now(), h.backend.writes.get() + h.backend.replays.get());
         for table in 0..TABLES {
+            if changes != 0 && table % (TABLES / changes) == 0 {
+                h.memory.mapped(0x7800_0000, 0x10000, &elsewhere, (table / (TABLES / changes) % 2) * 0x10000);
+            }
             if table % 324 == 0 {
+                // As `execute` starts a submission.
+                h.refresh_spans();
                 h.prep_scope.set(h.prep_scope.get() + 1);
                 h.clean_tables.invalidate(start, 0, usize::MAX);
             }
@@ -452,11 +669,14 @@ fn world_mix_mirror_benchmark() {
     samples.sort_by(f64::total_cmp);
     let median = samples[samples.len() / 2];
     println!(
-        "world mix: median {median:.2} ms a frame ({:.1} ns a fresh record, {} fresh a frame; backend writes {} a frame); quick {} replays {}; samples {samples:.2?}",
+        "world mix, {changes} pool-table changes a frame, snapshots kept: {keep}: median {median:.2} ms a frame ({:.1} ns a fresh record, {} fresh a frame; backend writes {} a frame); quick {} replays {}; samples {samples:.2?}",
         median * 1e6 / (TABLES * 8) as f64, TABLES * 8, changed / frames as u64, h.quick_mirrored.get(), h.backend.replays.get(),
     );
     if super::super::mirror_cost::on() {
         println!("cost trace: {}", super::super::mirror_cost::summary((frames + 2) as u64));
+        #[cfg(target_os = "macos")]
+        println!("decodes: {}", super::super::mirror_cost::whys((frames + 2) as u64));
+    }
     }
 }
 
