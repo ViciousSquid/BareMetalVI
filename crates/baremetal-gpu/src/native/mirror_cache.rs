@@ -104,6 +104,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return Err(Miss::Stale);
         }
         self.observe_cache_record(record);
+        super::super::mirror_cost::note_replayed();
         self.backend.write_descriptor(&heap.heap, index, &c.entry);
         if let Some(pages) = &*heap.addresses.borrow() {
             pages.write_at(8 * index, &c.address);
