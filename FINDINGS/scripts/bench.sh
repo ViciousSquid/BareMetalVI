@@ -16,6 +16,15 @@ fi
 export BAREMETAL_CONSOLE_PIPELINES=0 BAREMETAL_METAL_RESIDENCY_SETS=1 BAREMETAL_TEXTURE_DROP_TOP_MIP=1 \
   BAREMETAL_OUTPUT=1280x720 BAREMETAL_UPSCALER=6 BAREMETAL_STEP_OVER=pool BAREMETAL_PIPELINE_TIMEOUT_S=15 \
   BAREMETAL_TRACE_FRAME_TIME=1 BAREMETAL_AMBIENT=1
+# Since upstream #597, BAREMETAL_AMBIENT=1 takes its pass selectors from the console pipeline
+# profile, and a selector replaces the match by name (upstream #598). With stream pipelines
+# (BAREMETAL_CONSOLE_PIPELINES=0, above) the passes have other hashes, so nothing was lit (run D1).
+# These are the three passes this recipe binds at the first world frame, at the places the match
+# by name used before: resolve root slot 1 entry 22, reflection root slot 1 entry 5, sky.
+# Check the log for three "native ambient pass encoded" lines.
+export BAREMETAL_AMBIENT_PASS="${BAREMETAL_AMBIENT_PASS:-34fb51b8a0312e82:r1.22}" \
+  BAREMETAL_AMBIENT_REFLECT_PASS="${BAREMETAL_AMBIENT_REFLECT_PASS:-6fad2980c2774c90:r1.5}" \
+  BAREMETAL_AMBIENT_SKY_PASS="${BAREMETAL_AMBIENT_SKY_PASS:-a7cfe758751c20aa}"
 unset BAREMETAL_PHYSICAL_TILES VICTORY_PHYSICAL_TILES
 before=$(ls -d "$ROOT"/runs/2*/ 2>/dev/null | sort | tail -1 || true)
 ( sleep 5
