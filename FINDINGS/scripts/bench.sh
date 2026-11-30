@@ -15,11 +15,11 @@ if pgrep -f 'victory.exe|baremetal.app/Contents/MacOS/baremetal' >/dev/null; the
 fi
 export BAREMETAL_CONSOLE_PIPELINES=0 BAREMETAL_METAL_RESIDENCY_SETS=1 BAREMETAL_TEXTURE_DROP_TOP_MIP=1 \
   BAREMETAL_OUTPUT=1280x720 BAREMETAL_UPSCALER=6 BAREMETAL_STEP_OVER=pool BAREMETAL_PIPELINE_TIMEOUT_S=15 \
-  BAREMETAL_TRACE_FRAME_TIME=1
+  BAREMETAL_TRACE_FRAME_TIME=1 BAREMETAL_AMBIENT=1
 unset BAREMETAL_PHYSICAL_TILES VICTORY_PHYSICAL_TILES
-before=$(ls -d "$ROOT"/runs/*/ 2>/dev/null | sort | tail -1 || true)
+before=$(ls -d "$ROOT"/runs/2*/ 2>/dev/null | sort | tail -1 || true)
 ( sleep 5
-  log=$(ls -d "$ROOT"/runs/*/ 2>/dev/null | sort | tail -1)
+  log=$(ls -d "$ROOT"/runs/2*/ 2>/dev/null | sort | tail -1)
   [ "$log" != "$before" ] && echo "# run $label start $(date -u +%FT%TZ) $(git -C "$ROOT" rev-parse --short HEAD)" >> "${log}baremetal.log"
 ) &
 "$ROOT/tools/macos/run-native.sh" --console series-s "$BAREMETAL_GAME_DIR"
