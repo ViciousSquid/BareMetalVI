@@ -1,3 +1,6 @@
+> [!NOTE]
+> **This is a private fork that merges two projects into one repository:** BareMetalVI at the root, and [VIctory-macOS](victory/) in `victory/` with its history. Goal: 15+ fps on an M5 MacBook Air by optimising for Apple Silicon's unified memory. Status, measurements and next tasks: [FINDINGS/README.md](FINDINGS/README.md).
+
 <h1 align="center">BareMetalVI</h1>
 
 <p align="center">

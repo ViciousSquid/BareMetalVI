@@ -30,6 +30,18 @@ const ALLOWED_NAMES: &[&str] = &[
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
 const EXCEPTIONS: &[(&str, &str)] = &[
+    // victory/ is VIctory-macOS, merged into this fork with its history (2026-11-30). These are
+    // that project's own files of types this policy does not list; none holds title bytes.
+    ("victory/.victory-root", "VIctory-macOS's repository marker (empty), the counterpart of .baremetal-root"),
+    ("victory/crates/victory-formats/src/bcpack-tables.bin", "VIctory-macOS's copy of the BCPack constant tables, identical to the exempted crates/baremetal-formats/src/bcpack-tables.bin"),
+    ("victory/docs/images/banner.svg", "VIctory-macOS's own README drawing"),
+    ("victory/docs/images/stack.svg", "VIctory-macOS's own README drawing"),
+    ("victory/docs/images/tests.svg", "VIctory-macOS's own README drawing"),
+    ("victory/tools/macos/patches/ntdll-skip-host-mappings.patch", "VIctory-macOS's patch to CrossOver's Wine sources"),
+    ("victory/tools/macos/patches/winemac-fullscreen-mask-origin.patch", "VIctory-macOS's patch to CrossOver's Wine sources"),
+    ("victory/tools/macos/patches/wineserver-view-tree.patch", "VIctory-macOS's patch to CrossOver's Wine sources"),
+    ("victory/FINDINGS/scripts/window.py", "the investigation's run-log summariser for VIctory-macOS (FINDINGS/scripts/window.sh is this repository's copy)"),
+    ("victory/runtime-patches/victory-wide-sites.txt", "VIctory-macOS's generated wide-store site list for build 1.0.2.1: offsets and lengths only, no title bytes; over the size limit, now also generated per cache by VIctory itself"),
     (
         "crates/baremetal-formats/src/bcpack-tables.bin",
         "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",

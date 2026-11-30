@@ -1,16 +1,18 @@
 # Fork handoff: optimising for Apple Silicon unified memory
 
 **Started:** 2026-11-30
-**Repository:** ViciousSquid/BareMetalVI (private), based on BareMetalVI/BareMetalVI `dev` at `76c23fa6`
+**Repository:** ViciousSquid/BareMetalVI (private), the one repository of this fork: BareMetalVI at the root (based on BareMetalVI/BareMetalVI `dev` at `76c23fa6`), VIctory-macOS in `victory/` with its history (merged 2026-11-30)
 **Goal:** 15+ fps in the world on an M5 MacBook Air (24 GB, fanless), combining this code base with what works in VIctory-macOS where appropriate.
 
 Remotes in the local clone: `origin` is this private repository, `upstream` is BareMetalVI/BareMetalVI. `dev` tracks `upstream/dev`; the fork's work goes on `main`.
+
+**Layout.** The root is BareMetalVI's workspace (`crates/`, `apps/`, `tools/`). `victory/` is VIctory-macOS (ViciousSquid/VIctory-macOS up to `1f4e990a`, which included pragyaangaur/VIctory-macOS `main` as merged on 2026-11-30), imported with `git subtree` so its history is kept; it is its own Cargo workspace and builds and runs from inside `victory/` as before (`victory/setup.sh`, `victory/tools/macos/victory.sh`). Its other branches are kept as `victory-archive/*` (low-power profile, runtime-patch-data, two local backups). The public ViciousSquid/VIctory-macOS fork is retired. To take a later pragyaangaur/VIctory-macOS change: `git subtree pull --prefix=victory https://github.com/pragyaangaur/VIctory-macOS.git main`. Ten VIctory files of types the asset policy does not list (Wine patches, SVG drawings, its BCPack tables, the wide-store list, a marker and a Python script) are named one by one in `xtask/src/policy.rs` `EXCEPTIONS`, each with its reason.
 
 ## Why this base
 
 VIctory-macOS runs the title under Wine and draws through D3DMetal. D3DMetal refuses `OpenExistingHeapFromAddress`, so VIctory keeps host copies of title memory, tracks the title's writes with guarded pages and copies GPU writes back, and its submit thread waits for each submission to land before preparing the next. Every zero-copy attempt on that path failed to pay off (aliasing read 0 % of what the GPU asked for in place; loose aliasing 14 % slower on an M5 Air; the physical-tiles path does not run on 16 GB and was running when this Mac reset). BareMetalVI is the unified-memory design: its own process with no Wine, its own Metal backend through Apple's Metal Shader Converter, title memory wrapped zero-copy per physical-page pool, many submissions in flight, and an arm64 recompile of the title.
 
-The full investigation history (Rosetta wide-store faults, the copy architecture, every run) is in the VIctory-macOS checkout, `FINDINGS/finding.md` sections 13–14 and `FINDINGS/HANDOFF.md`, on the local branch `claude/victory-game-optimization-cbfbbf` (not pushed as of 2026-11-30). It quotes title instructions and so is not copied here (this repository's rule: nothing from the title).
+The full investigation history (Rosetta wide-store faults, the copy architecture, every run) is in [`victory/FINDINGS/finding.md`](../victory/FINDINGS/finding.md) sections 13–14 and [`victory/FINDINGS/HANDOFF.md`](../victory/FINDINGS/HANDOFF.md). It quotes a few decoded title instructions (from the Rosetta fault work) in prose; it is kept as VIctory-macOS's own history rather than copied into this folder.
 
 ## Measurements on this Mac, 2026-11-30
 
