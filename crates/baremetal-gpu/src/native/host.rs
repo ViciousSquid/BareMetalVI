@@ -2950,8 +2950,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Some(Ok(false))
             }
             Quick::Buffer { addr, size, key, constant, words } => {
+                // `BAREMETAL_TRACE_MIRROR_COST`: the four parts timed, in half the sampled tables.
+                let split = super::mirror_cost::splitting().then(std::time::Instant::now);
+                let part = |kind, from: Option<std::time::Instant>| from.map(|from| {
+                    let now = std::time::Instant::now();
+                    super::mirror_cost::piece(kind, from, now, 0, 0);
+                    now
+                });
                 self.forget_released();
                 let (buf, ptr, sig) = self.resolve_pool_followed(addr, u64::from(size)).ok().flatten()?;
+                let split = part(super::mirror_cost::Kind::QuickResolve, split);
                 // The stamp is replaced below: nothing between here and there can fail.
                 Self::forget_views(heap, index);
                 tables(words);
@@ -2960,7 +2968,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Some(sig) => drop(heap.title_views.borrow_mut().insert(index, (addr, u64::from(size), Some(sig)))),
                     None => drop(heap.title_views.borrow_mut().remove(&index)),
                 }
+                let split = part(super::mirror_cost::Kind::QuickNotes, split);
                 self.backend.write_buffer(&heap.heap, index, &buf, ptr, size);
+                let split = part(super::mirror_cost::Kind::QuickWrite, split);
                 heap.typed_pending.borrow_mut().set(index, false, false);
                 heap.shows(index, None);
                 heap.mark_mirrored(index, MirrorStamp {
@@ -2971,6 +2981,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     epoch: Cell::new(epoch),
                 });
                 self.count_quick(record, None, constant);
+                if part(super::mirror_cost::Kind::QuickStamp, split).is_some() {
+                    super::mirror_cost::quick_names(key.is_some());
+                }
                 Some(Ok(true))
             }
         }
@@ -3592,6 +3605,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if let (Some(before), Some(began)) = (before, began) {
                     let ended = std::time::Instant::now();
                     let (cost, replayed_from) = self.cost_kind(record, kind, quick_taken, &result);
+                    // A quick buffer mirror timed in parts holds their clock reads: counted apart.
+                    let cost = if cost == super::mirror_cost::Kind::QuickBuffer && super::mirror_cost::splitting() {
+                        super::mirror_cost::Kind::QuickBufferSplit
+                    } else {
+                        cost
+                    };
                     super::mirror_cost::piece(cost, began, ended, 0, 0);
                     if let Some(why) = why {
                         super::mirror_cost::general(cost, why, matches!(result, Ok(false)), replayed_from);
@@ -3657,9 +3676,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                         let began = timed.map(|_| std::time::Instant::now());
                         let views = views.get_or_insert_with(crate::descriptor::view_records);
-                        quick.push((index, record, Self::classify(views.get(record), &resources)));
+                        let class = Self::classify(views.get(record), &resources);
+                        quick.push((index, record, class));
                         if let Some(began) = began {
-                            super::mirror_cost::piece(super::mirror_cost::Kind::Classify, began, std::time::Instant::now(), 0, 0);
+                            let kind = if matches!(class, Quick::Buffer { key: Some(_), .. }) {
+                                super::mirror_cost::Kind::ClassifyObject
+                            } else {
+                                super::mirror_cost::Kind::Classify
+                            };
+                            super::mirror_cost::piece(kind, began, std::time::Instant::now(), 0, 0);
                             classify_inside += began.elapsed().as_nanos() as u64;
                             classify_nested += 1;
                         }

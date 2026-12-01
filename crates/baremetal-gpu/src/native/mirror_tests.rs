@@ -397,8 +397,13 @@ fn the_cost_trace_counts_each_mirror_by_its_kind() {
         let at = line.find(&format!(" {kind}=")).unwrap_or_else(|| panic!("no {kind} in: {line}"));
         line[at + kind.len() + 2..].split('x').next().unwrap().parse::<u64>().unwrap() / 16
     };
-    assert_eq!((count("quick_buffer"), count("quick_nothing"), count("image"), count("replay")), (4, 1, 1, 1), "{line}");
+    // A quick buffer mirror is counted whole, or in its four parts in a table that splits them.
+    let or_none = |kind: &str| if line.contains(&format!(" {kind}=")) { count(kind) } else { 0 };
+    let whole_or_split = or_none("quick_buffer") + or_none("quick_buffer_split");
+    assert_eq!(or_none("quick_resolve"), or_none("quick_buffer_split"), "{line}");
+    assert_eq!((whole_or_split, count("quick_nothing"), count("image"), count("replay")), (4, 1, 1, 1), "{line}");
     assert_eq!((count("compare"), count("classify"), count("table"), count("clean")), (2, 7, 2, 1), "{line}");
+    assert!(!line.contains("classify_object="), "no view here names a buffer object: {line}");
     assert!(line.contains("tables=3 ") && line.contains(" compared=512 "), "{line}");
     for kind in ["typed=", "null=", "failed=", "other="] {
         assert!(!line.contains(kind), "{line}");
@@ -919,6 +924,131 @@ fn the_kept_snapshot_check_finds_a_replay_that_differs_from_a_decode() {
     });
     super::super::mirror_cost::check_kept_for_test(false);
     assert!(line.contains("kept_checked_image=2 kept_differed_image=1"), "{line}");
+}
+
+/// The quick mirror of a plain buffer view, piece by piece (#537): what each step of
+/// `mirror_quick` and of the table check around it costs alone, for the three kinds of plain
+/// buffer view (a constant buffer, a raw view of title memory, a structured view of a buffer
+/// object), then the whole of `mirror_quick` and of `remirror_tables` an entry. A fake backend,
+/// with the heap's address and stride tables made as in the world. The pieces are run over
+/// fresh entries in a ring, as the title writes them. `BENCH_OPS` sets the entries a piece (200,000).
+#[test]
+#[ignore = "CPU benchmark: run --release --ignored --nocapture"]
+fn quick_mirror_components_benchmark() {
+    use crate::descriptor::View;
+    use std::{hint::black_box, time::Instant};
+    const SLOTS: usize = 1 << 18;
+    const A: u64 = 0x7000_0000;
+    const OBJECTS: usize = 512;
+    let ops: usize = std::env::var("BENCH_OPS").ok().and_then(|v| v.parse().ok()).unwrap_or(200_000);
+    let mut h = NativeHost::new(Recording::default());
+    (h.dense_entries, h.record_loads, h.fast_buffers, h.cache_mirrors, h.table_clean) = (true, true, true, true, true);
+    let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 1 << 26, memory_entry: None };
+    h.memory.mapped(A as usize, pool.len, &pool, 0);
+    let mut records = vec![0u32; SLOTS * 8];
+    let start = records.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, SLOTS).unwrap();
+    h.view_strides(&heap).unwrap();
+    h.view_addresses(&heap).unwrap();
+    // Buffer objects the structured views name, among a few thousand registered resources.
+    for i in 0..4096usize {
+        h.register_buffer(0x5100_0000 + i * 64, A + (i as u64 % 1024) * 0x10000, 0x10000);
+    }
+    // A few entries with notes of every kind, so no side table is empty (as in the world).
+    let texture = h.texture(&TextureDesc::d2(Format::Rgba8Unorm, 8, 8)).unwrap();
+    h.register_texture(0x5200_0000, &texture);
+    crate::descriptor::record(start + 32 * (SLOTS as u64 - 1), View::Shader(0x5200_0000, None));
+    h.mirror(start + 32 * (SLOTS as u64 - 1)).unwrap();
+    for (table, key) in [(&heap.spanned, ((1usize, 1usize), 1u64))] {
+        table.borrow_mut().insert(SLOTS - 2, key);
+    }
+    for table in [&heap.twin_uavs, &heap.twin_srvs, &heap.depth_srvs] {
+        table.borrow_mut().insert(SLOTS - 2, 1);
+    }
+    heap.pending_mirror.borrow_mut().insert(SLOTS - 2, ([1; 12], 0, 0));
+    // The three kinds, as records the title copies from.
+    let kinds: [(&str, Box<dyn Fn(usize) -> View>); 3] = [
+        ("constant buffer", Box::new(|i| View::Constant(A + (i as u64 % 4096) * 256, 256))),
+        ("raw view of title memory", Box::new(|i| {
+            let mut res = [0; 14];
+            res[0] = 1;
+            let mut d = [0; 16];
+            let address = A + (i as u64 % 4096) * 256;
+            (d[1], d[6], d[8], d[10], d[11]) = (1, 8, 1, address as u32, (address >> 32) as u32);
+            View::Placed(false, res, d)
+        })),
+        ("structured view of a buffer object", Box::new(|i| View::Shader(0x5100_0000 + (i % OBJECTS) * 64, Some([0, 1, 0, 0, (i % 64) as u32, 0, 16, 32, 0, 0])))),
+    ];
+    let memory = h.memory.generation();
+    let median = |mut v: Vec<f64>| { v.sort_by(f64::total_cmp); v[v.len() / 2] };
+    // `f(i)` over `ops` entries, seven times: the median in nanoseconds an entry.
+    let time = |f: &mut dyn FnMut(usize)| median((0..7).map(|round| {
+        let t = Instant::now();
+        for i in 0..ops { f((round * ops + i) % (SLOTS - 64)); }
+        t.elapsed().as_nanos() as f64 / ops as f64
+    }).collect());
+    for (name, view_of) in &kinds {
+        let mut staging = vec![[0u32; 3]; 4096];
+        for i in 0..4096 {
+            crate::descriptor::record(staging.as_mut_ptr().wrapping_add(i) as u64, view_of(i));
+        }
+        let record = |i: usize| -> [u8; 12] {
+            let w = staging[i % 4096];
+            let mut r = [0u8; 12];
+            for (n, word) in w.iter().enumerate() { r[n * 4..][..4].copy_from_slice(&word.to_le_bytes()); }
+            r
+        };
+        let quick = |i: usize| {
+            let views = crate::descriptor::view_records();
+            NativeHost::<Recording>::classify(views.get(record(i)), &h.resources.borrow())
+        };
+        let Quick::Buffer { addr, size, key, .. } = quick(7) else { panic!("{name}: not a quick buffer view") };
+        let epoch = h.resources_epoch.get();
+        println!("-- {name} (ns an entry)");
+        let total = Cell::new(0.0);
+        let row = |label: &str, ns: f64, counted: bool| {
+            if counted { total.set(total.get() + ns); }
+            println!("  {label:44} {ns:7.1}");
+        };
+        // The table check's share: the record looked up and classified, one lock of the view
+        // table a record here (a table takes it once).
+        {
+            let (views, resources) = (crate::descriptor::view_records(), h.resources.borrow());
+            row("classify (view lookup, decode, words)", time(&mut |i| { black_box(NativeHost::<Recording>::classify(views.get(record(i)), &resources)); }), true);
+        }
+        row("forget_released", time(&mut |_| h.forget_released()), true);
+        row("resolve_pool_followed", time(&mut |i| { black_box(h.resolve_pool_followed(addr + (i as u64 % 64) * 256, u64::from(size)).unwrap()); }), true);
+        row("forget_views (6 side tables)", time(&mut |i| NativeHost::<Recording>::forget_views(&heap, i)), true);
+        row("address and stride words", time(&mut |i| {
+            let (addresses, strides) = (heap.addresses.borrow(), heap.strides.borrow());
+            if let Some(pages) = &*addresses { pages.write_at(8 * i, black_box(&[1, 2, 3, 4, 0, 0, 0, 0])); }
+            if let Some(pages) = &*strides { NativeHost::<Recording>::write_stride_words(pages, i, 4, 0); }
+        }), true);
+        row("title_views insert", time(&mut |i| { heap.title_views.borrow_mut().insert(i, (addr + i as u64, u64::from(size), Some(7))); }), true);
+        let (buffer, ptr, _) = h.resolve_pool_followed(addr, u64::from(size)).unwrap().unwrap();
+        row("backend write_buffer (the fake one)", time(&mut |i| h.backend.write_buffer(&heap.heap, i, &buffer, ptr, size)), true);
+        row("typed_pending.set + shows(None)", time(&mut |i| { heap.typed_pending.borrow_mut().set(i, false, false); heap.shows(i, None); }), true);
+        row("resource_version (if the view names an object)", if key.is_some() { time(&mut |_| { black_box(h.resource_version(key.unwrap())); }) } else { 0.0 }, true);
+        row("mark_mirrored (the stamp)", time(&mut |i| heap.mark_mirrored(i, MirrorStamp { record: record(i), memory, fixed_null: false, resources: key.map(|k| (k, 1)), epoch: Cell::new(epoch) })), true);
+        row("sum of the pieces", total.get(), false);
+        row("mirror_quick, whole", time(&mut |i| { black_box(h.mirror_quick(&heap, i, record(i), quick(i), memory, epoch)); }) - time(&mut |i| { black_box(quick(i)); }), false);
+        // The whole path: tables of 16 with 8 fresh records each, the title's stores included.
+        let mut cursor = 0usize;
+        let mut serial = 0usize;
+        let tables = ops / 8;
+        let whole = median((0..7).map(|_| {
+            let t = Instant::now();
+            for table in 0..tables {
+                if table % 324 == 0 { h.prep_scope.set(h.prep_scope.get() + 1); h.clean_tables.invalidate(start, 0, usize::MAX); }
+                if cursor + 16 > SLOTS - 64 { cursor = 0; }
+                for k in 0..8 { serial += 1; records[(cursor + k) * 8..][..3].copy_from_slice(&staging[serial % 4096]); }
+                h.remirror_tables(black_box(&[Some(Root::Table(heap.clone(), cursor))]), None);
+                cursor += 8;
+            }
+            t.elapsed().as_nanos() as f64 / (tables * 8) as f64
+        }).collect());
+        row("remirror_tables, a fresh entry (16 checked)", whole, false);
+    }
 }
 
 /// The steady world's descriptor work a frame, in the mix measured on an M5 Air (#537): about

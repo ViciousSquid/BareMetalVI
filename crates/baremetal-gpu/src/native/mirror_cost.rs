@@ -51,10 +51,25 @@ pub(crate) enum Kind {
     Other,
     /// A mirror that failed.
     Failed,
+    /// One changed record classified that turned out a plain view of a buffer object (the
+    /// resource is looked up for each of its words); the others are under `Classify`.
+    ClassifyObject,
+    /// The quick path of a plain buffer view in a table whose quick mirrors are timed in four
+    /// parts (half of the sampled tables), so that `QuickBuffer` holds no clock reads of theirs.
+    QuickBufferSplit,
+    /// Part of a quick buffer mirror: released pools forgotten, the pool mapping resolved.
+    QuickResolve,
+    /// Part of a quick buffer mirror: the entry's old notes dropped, its address and stride
+    /// words written, its title range noted.
+    QuickNotes,
+    /// Part of a quick buffer mirror: the backend's entry written.
+    QuickWrite,
+    /// Part of a quick buffer mirror: the typed and image notes cleared, the stamp written.
+    QuickStamp,
 }
 
 impl Kind {
-    const ALL: [Kind; 13] = [
+    const ALL: [Kind; 19] = [
         Kind::Clean,
         Kind::Compare,
         Kind::Classify,
@@ -68,6 +83,12 @@ impl Kind {
         Kind::Image,
         Kind::Other,
         Kind::Failed,
+        Kind::ClassifyObject,
+        Kind::QuickBufferSplit,
+        Kind::QuickResolve,
+        Kind::QuickNotes,
+        Kind::QuickWrite,
+        Kind::QuickStamp,
     ];
 
     #[cfg(any(target_os = "macos", test))]
@@ -86,6 +107,12 @@ impl Kind {
             Kind::Image => "image",
             Kind::Other => "other",
             Kind::Failed => "failed",
+            Kind::ClassifyObject => "classify_object",
+            Kind::QuickBufferSplit => "quick_buffer_split",
+            Kind::QuickResolve => "quick_resolve",
+            Kind::QuickNotes => "quick_notes",
+            Kind::QuickWrite => "quick_write",
+            Kind::QuickStamp => "quick_stamp",
         }
     }
 }
@@ -156,6 +183,11 @@ static PUT_OFF: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static GENERATIONS: AtomicU64 = AtomicU64::new(0);
 static RELEASES: AtomicU64 = AtomicU64::new(0);
 static LAST_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Whether the table check in progress times its quick buffer mirrors in parts ([`splitting`]).
+static SPLIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Quick buffer mirrors of split tables that name a buffer object, and that name none.
+static QUICK_OBJECT: AtomicU64 = AtomicU64::new(0);
+static QUICK_PLAIN: AtomicU64 = AtomicU64::new(0);
 /// Snapshots a pool-table change kept (`BAREMETAL_MIRROR_CACHE_KEEP`) and dropped.
 static KEPT: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -217,6 +249,8 @@ pub(crate) fn table() -> Option<Instant> {
     let sampled = x.is_multiple_of(EVERY);
     #[cfg(test)]
     let sampled = sampled || FORCED.with(|f| f.get());
+    // Half of the sampled checks also time the parts of their quick buffer mirrors.
+    SPLIT.store(sampled && (x >> 9) & 1 == 0, Relaxed);
     sampled.then(|| {
         clock_cost();
         Instant::now()
@@ -246,6 +280,17 @@ pub(crate) fn compared(start: Instant, end: Instant, inside: u64, nested: u64, e
 fn add(kind: Kind, nanos: u64) {
     COUNT[kind as usize].fetch_add(1, Relaxed);
     NANOS[kind as usize].fetch_add(nanos, Relaxed);
+}
+
+/// Whether the table check in progress times its quick buffer mirrors in parts.
+#[inline]
+pub(crate) fn splitting() -> bool {
+    on() && SPLIT.load(Relaxed)
+}
+
+/// A quick buffer mirror of a split table names a buffer object (`object`) or none.
+pub(crate) fn quick_names(object: bool) {
+    if object { &QUICK_OBJECT } else { &QUICK_PLAIN }.fetch_add(1, Relaxed);
 }
 
 /// A table check runs at pool-table generation `generation`: counts the changes of it.
@@ -299,6 +344,10 @@ pub(crate) fn whys(frames: u64) -> String {
         KEPT.swap(0, Relaxed) as f64 / frames,
         DROPPED.swap(0, Relaxed) as f64 / frames
     )];
+    let (object, plain) = (QUICK_OBJECT.swap(0, Relaxed), QUICK_PLAIN.swap(0, Relaxed));
+    if object + plain != 0 {
+        parts.push(format!("quick_object_share={:.3}", object as f64 / (object + plain) as f64));
+    }
     // Every check is counted, not one in sixteen: totals since the last line, not a frame's.
     let names = ["image", "typed", "other"];
     for (kind, name) in names.iter().enumerate() {

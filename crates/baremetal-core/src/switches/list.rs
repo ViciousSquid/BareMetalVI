@@ -393,6 +393,8 @@ super::switches! {
         "Logs mesh dispatch group counts and count-buffer values read from title memory, with a tally";
     TRACE_MIRROR_COST: Bool = "off", Gpu, Diagnostic, Set,
         "Times one descriptor table check in 16 and logs what finding and each kind of mirror cost a frame";
+    TRACE_MIRROR_KEEP_CHECK: Bool = "off", Gpu, Diagnostic, Set,
+        "With MIRROR_CACHE_KEEP: decodes again after each replay of a kept snapshot and counts the ones that differ";
     TRACE_MISSING: Int = "unset", Gpu, Diagnostic, Value,
         "Logs the first calls of unimplemented object methods; value: bytes shown behind argument 3 (0x40)";
     TRACE_MISSING_CALLS: Int = "12", Gpu, Diagnostic, Value,
