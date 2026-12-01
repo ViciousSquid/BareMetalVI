@@ -8,6 +8,11 @@ pub trait DescriptorBackend: GraphicsBackend {
     type Descriptor;
     fn capture_descriptor(&self, heap: &Self::Heap, index: usize) -> Self::Descriptor;
     fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor);
+    /// What the GPU reads of a captured entry, to compare two of them
+    /// (`BAREMETAL_TRACE_MIRROR_KEEP_CHECK`); a backend that cannot say gives zeros.
+    fn descriptor_words(_entry: &Self::Descriptor) -> [u64; 3] {
+        [0; 3]
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -18,6 +23,9 @@ impl DescriptorBackend for baremetal_metal::metal::Metal {
     }
     fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor) {
         self.write_descriptor(heap, index, entry);
+    }
+    fn descriptor_words(entry: &Self::Descriptor) -> [u64; 3] {
+        entry.words()
     }
 }
 
@@ -75,6 +83,8 @@ pub(super) struct CachedMirror<E> {
     /// of the mappings under it is taken again before the next replay, since a mapping cut
     /// beside the view changes it though the view's own pages did not move.
     resign: bool,
+    /// Kept across a pool-table change at least once (`BAREMETAL_TRACE_MIRROR_KEEP_CHECK`).
+    kept: bool,
 }
 
 /// `BAREMETAL_MIRROR_CACHE_KEEP` (#537, an experiment): whether a change of the pool table keeps
@@ -125,6 +135,7 @@ impl<E> CachedMirror<E> {
     fn restamp(&mut self, memory: u64) {
         Rc::make_mut(&mut self.stamp).memory = memory;
         self.resign = self.title.is_some();
+        self.kept = true;
     }
 }
 
@@ -198,7 +209,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             c.resign = false;
         }
         self.observe_cache_record(record);
-        super::super::mirror_cost::note_replayed();
+        let snapshot = if c.image.is_some() { 0 } else if c.pending.0 { 1 } else { 2 };
+        super::super::mirror_cost::note_replayed(snapshot);
+        if c.kept { super::super::mirror_cost::note_kept_replay(snapshot); }
         self.backend.write_descriptor(&heap.heap, index, &c.entry);
         if let Some(pages) = &*heap.addresses.borrow() {
             pages.write_at(8 * index, &c.address);
@@ -266,6 +279,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             min_lod: super::super::descriptors::min_lod_word(view, &self.resources.borrow()),
             address: self.address_words(Some(view)),
             resign: false,
+            kept: false,
         };
         let mut cache = self.mirror_cache.borrow_mut();
         // A fixed bound on retained allocations as well as CPU metadata. Resetting on overflow

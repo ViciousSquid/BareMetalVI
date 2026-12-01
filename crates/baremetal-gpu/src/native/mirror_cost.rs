@@ -143,14 +143,15 @@ impl Why {
     }
 }
 
-/// The general mirrors of the second line, by what they turned out to be.
+/// The general mirrors of the second line, by what they turned out to be: decoded (a texture
+/// view, a typed buffer view, anything else) or replayed from a snapshot of one of those.
 #[cfg(target_os = "macos")]
-const GROUPS: [&str; 4] = ["image", "typed", "other", "replay"];
+const GROUPS: [&str; 6] = ["image", "typed", "other", "replay_image", "replay_typed", "replay_other"];
 
 /// Sampled general mirrors since the last log line, by group and by [`Why`], and those of each
 /// group that were put off (no view made).
-static WHYS: [[AtomicU64; 8]; 4] = [const { [const { AtomicU64::new(0) }; 8] }; 4];
-static PUT_OFF: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static WHYS: [[AtomicU64; 8]; 6] = [const { [const { AtomicU64::new(0) }; 8] }; 6];
+static PUT_OFF: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// Pool-table generations seen to change at a table check, and calls that found pools released.
 static GENERATIONS: AtomicU64 = AtomicU64::new(0);
 static RELEASES: AtomicU64 = AtomicU64::new(0);
@@ -158,6 +159,13 @@ static LAST_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// Snapshots a pool-table change kept (`BAREMETAL_MIRROR_CACHE_KEEP`) and dropped.
 static KEPT: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+/// `BAREMETAL_TRACE_MIRROR_KEEP_CHECK`: replays of kept snapshots decoded again and compared, by
+/// kind of snapshot (texture, typed buffer, other), and those that differed.
+static CHECKED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static DIFFERED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// The kind of snapshot (+1) the general mirror in progress replayed after it was kept across a
+/// pool-table change; 0: none.
+static KEPT_REPLAY: AtomicU64 = AtomicU64::new(0);
 
 /// Sampled pieces since the last log line: how many, and their nanoseconds (clock cost taken off).
 static COUNT: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
@@ -267,11 +275,12 @@ pub(crate) fn released() {
 
 /// A timed general mirror that turned out `kind`, with what the cache held of its record before
 /// (`why`) and whether it was put off.
-pub(crate) fn general(kind: Kind, why: Why, put_off: bool) {
-    let group = match kind {
-        Kind::Image => 0,
-        Kind::Typed => 1,
-        Kind::Replay => 3,
+pub(crate) fn general(kind: Kind, why: Why, put_off: bool, replayed: Option<usize>) {
+    let group = match (kind, replayed) {
+        (Kind::Replay, Some(snapshot)) => 3 + snapshot.min(2),
+        (Kind::Replay, None) => 5,
+        (Kind::Image, _) => 0,
+        (Kind::Typed, _) => 1,
         _ => 2,
     };
     WHYS[group][why as usize].fetch_add(1, Relaxed);
@@ -290,6 +299,14 @@ pub(crate) fn whys(frames: u64) -> String {
         KEPT.swap(0, Relaxed) as f64 / frames,
         DROPPED.swap(0, Relaxed) as f64 / frames
     )];
+    // Every check is counted, not one in sixteen: totals since the last line, not a frame's.
+    let names = ["image", "typed", "other"];
+    for (kind, name) in names.iter().enumerate() {
+        let (checked, differed) = (CHECKED[kind].swap(0, Relaxed), DIFFERED[kind].swap(0, Relaxed));
+        if checked != 0 {
+            parts.push(format!("kept_checked_{name}={checked} kept_differed_{name}={differed}"));
+        }
+    }
     for (group, name) in GROUPS.iter().enumerate() {
         let counts: Vec<String> = Why::ALL
             .iter()
@@ -309,17 +326,50 @@ pub(crate) fn whys(frames: u64) -> String {
     parts.join(" ")
 }
 
-/// The general mirror in progress was served from the mirror cache.
+/// The general mirror in progress was served from the mirror cache, from a snapshot of kind
+/// `snapshot` (0: a texture view, 1: a typed buffer view, 2: anything else).
 #[inline]
-pub(crate) fn note_replayed() {
+pub(crate) fn note_replayed(snapshot: usize) {
     if on() {
-        REPLAYED.store(1, Relaxed);
+        REPLAYED.store(snapshot as u64 + 1, Relaxed);
     }
 }
 
-/// Whether a general mirror since the last call was replayed from the cache.
-pub(crate) fn take_replayed() -> bool {
-    REPLAYED.swap(0, Relaxed) != 0
+/// The kind of snapshot a general mirror since the last call was replayed from, if one was.
+pub(crate) fn take_replayed() -> Option<usize> {
+    REPLAYED.swap(0, Relaxed).checked_sub(1).map(|n| n as usize)
+}
+
+/// `BAREMETAL_TRACE_MIRROR_KEEP_CHECK=1` (#537, with `BAREMETAL_MIRROR_CACHE_KEEP`): every replay
+/// of a snapshot that was kept across a pool-table change is followed by a decode of the same
+/// record into the same entry, and what the two left is compared (`NativeHost::mirror_record`).
+/// The decode's result stands, so the picture is the dropping host's; the run pays for both.
+pub(crate) fn checking_kept() -> bool {
+    #[cfg(test)]
+    if CHECK_FORCED.with(|f| f.get()) {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_MIRROR_KEEP_CHECK").is_some())
+}
+
+/// The general mirror in progress replayed a snapshot of kind `snapshot` that had been kept.
+#[inline]
+pub(crate) fn note_kept_replay(snapshot: usize) {
+    if checking_kept() {
+        KEPT_REPLAY.store(snapshot as u64 + 1, Relaxed);
+    }
+}
+
+/// The kind of kept snapshot the general mirror just done replayed, if it did.
+pub(crate) fn take_kept_replay() -> Option<usize> {
+    KEPT_REPLAY.swap(0, Relaxed).checked_sub(1).map(|n| n as usize)
+}
+
+/// A kept snapshot of kind `snapshot` was checked against a decode: `same`, or not.
+pub(crate) fn kept_checked(snapshot: usize, same: bool) -> (u64, u64) {
+    let kind = snapshot.min(2);
+    (CHECKED[kind].fetch_add(1, Relaxed) + 1, DIFFERED[kind].fetch_add(u64::from(!same), Relaxed) + u64::from(!same))
 }
 
 /// The counts since the last call as the frame log's line, over `frames` frames.
@@ -382,6 +432,14 @@ pub(crate) fn log(frame: u64) {
 thread_local! {
     /// [`capture`] is running on this thread: the trace is on and every table check is timed.
     static FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A test asked for the kept-snapshot check on this thread ([`check_kept_for_test`]).
+    static CHECK_FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Turns the kept-snapshot check on or off for this thread's tests.
+#[cfg(test)]
+pub(crate) fn check_kept_for_test(on: bool) {
+    CHECK_FORCED.with(|f| f.set(on));
 }
 
 /// The tests of the counters, one at a time (the counters are the process's).

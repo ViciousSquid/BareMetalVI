@@ -340,6 +340,13 @@ pub struct Descriptor {
     can_write: bool,
 }
 
+impl Descriptor {
+    /// The three words the GPU reads of the entry.
+    pub fn words(&self) -> [u64; 3] {
+        self.words
+    }
+}
+
 impl Heap {
     #[inline]
     fn buf(&self) -> &Retained<ProtocolObject<dyn MTLBuffer>> {

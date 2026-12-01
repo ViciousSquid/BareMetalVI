@@ -645,6 +645,18 @@ fn same_record(a: &[u8; 12], b: &[u8; 12]) -> bool {
     words(a) == words(b)
 }
 
+/// What a mirror left of an entry (`NativeHost::entry_state`).
+#[derive(Debug, PartialEq)]
+struct EntryState {
+    words: [u64; 3],
+    stamp: Option<MirrorStamp>,
+    title: Option<super::list::TitleView>,
+    span: Option<SpanRef>,
+    typed: (bool, bool),
+    shown: Option<usize>,
+    twins: (Option<usize>, Option<usize>, Option<usize>),
+}
+
 /// Descriptor bytes alone do not identify a GPU view: streaming can remap the
 /// same title address to another pool slice without changing the descriptor.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2991,9 +3003,47 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// Both callers have already checked the slot's stamp; table scans also supply its bytes.
     fn mirror_record(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], memory: u64, epoch: u64) -> Result<bool, String> {
+        let result = self.mirror_record_from(heap, index, record, memory, epoch, true);
+        // `BAREMETAL_TRACE_MIRROR_KEEP_CHECK` (#537): a snapshot kept across a pool-table change
+        // was replayed: the record is decoded into the same entry, and the two must agree.
+        if super::mirror_cost::checking_kept()
+            && let Some(snapshot) = super::mirror_cost::take_kept_replay()
+        {
+            let replayed = (self.entry_state(heap, index), result.clone());
+            let result = self.mirror_record_from(heap, index, record, memory, epoch, false);
+            let decoded = (self.entry_state(heap, index), result.clone());
+            let same = replayed == decoded;
+            let (checked, differed) = super::mirror_cost::kept_checked(snapshot, same);
+            if !same && (differed <= 32 || differed.is_power_of_two()) {
+                tracing::warn!(snapshot, index, ?record, checked, differed, ?replayed, ?decoded, "a kept snapshot replayed differs from a decode of its record (BAREMETAL_TRACE_MIRROR_KEEP_CHECK)");
+            }
+            return result;
+        }
+        result
+    }
+
+    /// What a mirror left of entry `index`, for the kept-snapshot check: the words the GPU reads
+    /// and the host's notes of the entry.
+    fn entry_state(&self, heap: &NativeHeap<B>, index: usize) -> EntryState {
+        let pending = heap.typed_pending.borrow();
+        EntryState {
+            words: B::descriptor_words(&self.backend.capture_descriptor(&heap.heap, index)),
+            stamp: heap.mirrored.borrow().get(&index).cloned(),
+            title: heap.title_views.borrow().get(&index).copied(),
+            span: heap.spanned.borrow().get(&index).copied(),
+            typed: (pending.contains(index), pending.is_explicit(index)),
+            shown: heap.shown(index),
+            twins: (heap.twin_uavs.borrow().get(&index).copied(), heap.twin_srvs.borrow().get(&index).copied(), heap.depth_srvs.borrow().get(&index).copied()),
+        }
+    }
+
+    /// [`Self::mirror_record`]; `cached`: whether a snapshot of the record may be replayed.
+    fn mirror_record_from(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], memory: u64, epoch: u64, cached: bool) -> Result<bool, String> {
         Self::forget_entry(heap, index);
-        let miss = match self.cached_mirror(heap, index, record, memory, epoch) {
-            Ok(()) => return Ok(true), Err(reason) => reason,
+        let miss = if !cached { mirror_cache::Miss::Cold } else {
+            match self.cached_mirror(heap, index, record, memory, epoch) {
+                Ok(()) => return Ok(true), Err(reason) => reason,
+            }
         };
         let (view, nothing) = match crate::descriptor::view_records().get(record) {
             Ok(view) => (Some(view.clone()), Nothing::Unknown),
@@ -3541,10 +3591,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 };
                 if let (Some(before), Some(began)) = (before, began) {
                     let ended = std::time::Instant::now();
-                    let cost = self.cost_kind(record, kind, quick_taken, &result);
+                    let (cost, replayed_from) = self.cost_kind(record, kind, quick_taken, &result);
                     super::mirror_cost::piece(cost, began, ended, 0, 0);
                     if let Some(why) = why {
-                        super::mirror_cost::general(cost, why, matches!(result, Ok(false)));
+                        super::mirror_cost::general(cost, why, matches!(result, Ok(false)), replayed_from);
                     }
                     timed_inside.set(timed_inside.get() + before.elapsed().as_nanos() as u64);
                     timed_nested.set(timed_nested.get() + 1);
@@ -3667,23 +3717,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// What a timed mirror was, for `BAREMETAL_TRACE_MIRROR_COST`: asked after it ran, outside
     /// its time. `quick`: what the check classified it as; `quick_taken`: the quick path did it.
-    fn cost_kind(&self, record: [u8; 12], quick: Quick, quick_taken: bool, result: &Result<bool, String>) -> super::mirror_cost::Kind {
+    fn cost_kind(&self, record: [u8; 12], quick: Quick, quick_taken: bool, result: &Result<bool, String>) -> (super::mirror_cost::Kind, Option<usize>) {
         use super::mirror_cost::Kind;
         let replayed = super::mirror_cost::take_replayed();
-        if result.is_err() { return Kind::Failed; }
+        if result.is_err() { return (Kind::Failed, None); }
         if quick_taken {
-            return if matches!(quick, Quick::Buffer { .. }) { Kind::QuickBuffer } else { Kind::QuickNothing };
+            return (if matches!(quick, Quick::Buffer { .. }) { Kind::QuickBuffer } else { Kind::QuickNothing }, None);
         }
-        if replayed { return Kind::Replay; }
-        let Some(view) = crate::descriptor::view_record(record) else { return Kind::Other };
+        if replayed.is_some() { return (Kind::Replay, replayed); }
+        let Some(view) = crate::descriptor::view_record(record) else { return (Kind::Other, None) };
         let resources = self.resources.borrow();
-        match decode(&view, &resources) {
+        let kind = match decode(&view, &resources) {
             Some(Decoded::Buffer { addr: 0, .. }) => Kind::Null,
             Some(Decoded::Buffer { .. }) if typed_buffer(&view, &resources).is_some() => Kind::Typed,
             Some(Decoded::Buffer { .. }) => Kind::Buffer,
             Some(Decoded::Image { .. }) => Kind::Image,
             _ => Kind::Other,
-        }
+        };
+        (kind, None)
     }
 
     /// Why `remirror_tables` mirrors entry `index` of `h` again (`BAREMETAL_TRACE_DESCRIPTORS`,

@@ -87,6 +87,9 @@ impl DescriptorBackend for Recording {
         self.replace_slot_buf(heap, index, None);
         if let Some(detail) = &entry.2 { self.detail(heap, index, **detail); }
     }
+    fn descriptor_words(entry: &Self::Descriptor) -> [u64; 3] {
+        [entry.0 as u64, u64::from(entry.1), 0]
+    }
 }
 
 impl ComputeBackend for Recording {
@@ -402,7 +405,7 @@ fn the_cost_trace_counts_each_mirror_by_its_kind() {
     }
     // The second line: the texture view decoded because the cache had no snapshot of it, then
     // replayed from one.
-    assert!(line.contains(" image_cold=16 ") && line.ends_with(" replay_hit=16"), "{line}");
+    assert!(line.contains(" image_cold=16 ") && line.ends_with(" replay_image_hit=16"), "{line}");
 }
 
 /// A typed (4-byte structured) view of `elements` elements of title memory at `address`: the
@@ -436,6 +439,7 @@ mod keep {
     /// As `execute` starts a submission, then the table at `at` checked.
     pub fn check(h: &NativeHost<Recording>, heap: &Rc<NativeHeap<Recording>>, at: usize) {
         h.refresh_spans();
+        h.flush_twin_remirror();
         h.follow_title_pages();
         h.forget_released();
         h.prep_scope.set(h.prep_scope.get() + 1);
@@ -530,6 +534,95 @@ fn a_pool_change_keeps_the_snapshots_it_cannot_have_touched() {
         records[16 * 8..].fill(0);
     }
     assert_eq!(seen[0], seen[1]);
+}
+
+/// `BAREMETAL_MIRROR_CACHE_KEEP` (#537): a kept texture snapshot never shows what the texture
+/// was. Between pool-table changes that touch none of it: a depth texture gets its writable
+/// twin (colour reads must follow it), a texture loses top levels, is given up under the budget,
+/// is made again, and is covered by a later placement. After each, the records in fresh entries
+/// show what a host that drops every snapshot shows.
+#[test]
+fn kept_texture_snapshots_follow_twins_dropped_levels_and_eviction() {
+    use crate::descriptor::View;
+    use keep::B;
+    const DEPTH: usize = 0x5000_0070;
+    const COLOUR: usize = 0x5000_0080;
+    const UAV: usize = 150;
+    let pools = keep::pools();
+    let mut records = vec![0u32; 160 * 8];
+    let start = records.as_mut_ptr() as u64;
+    // Slot 0: a colour read of the depth texture. Slot 1: a view of four levels from level 2 of
+    // the colour texture. Kept aside in slot 150: an unordered view of the depth texture.
+    crate::descriptor::record(start, View::Shader(DEPTH, Some([41, 4, 0, 0, 0, 1, 0, 0, 0, 0])));
+    crate::descriptor::record(start + 32, View::Shader(COLOUR, Some([28, 4, 0, 0, 2, 4, 0, 0, 0, 0])));
+    crate::descriptor::record(start + 32 * UAV as u64, View::Unordered(DEPTH, 0, Some([41, 4, 0, 0, 0, 0, 0, 0, 0, 0])));
+    let mut seen = Vec::new();
+    for keep in [true, false] {
+        let (h, heap) = keep::host(keep, &mut records, 160);
+        h.backend.capture_details.set(true);
+        let desc = TextureDesc::d2(Format::D32Float, 8, 8);
+        let depth = h.texture(&desc).unwrap();
+        h.register_texture(DEPTH, &depth);
+        h.register_depth(DEPTH, &depth, &desc);
+        h.register_texture(COLOUR, &Rc::new(55));
+        let detail = |i: usize| h.backend.details.borrow().get(&(&heap.heap as *const _ as usize, i)).copied();
+        let cached = || [0, 1].map(|slot| keep::cached(&h, &heap, slot));
+        keep::check(&h, &heap, 0);
+        assert_eq!(heap.heap.borrow()[&0], (*depth, u32::MAX));
+        // The table changes elsewhere before each event below: only the keeping host still
+        // holds the two snapshots when the event comes.
+        let mut at = 0;
+        let mut elsewhere = |records: &mut Vec<u32>, n: usize| {
+            h.memory.mapped(B as usize, 0x10000, &pools[1 + n % 2], 0);
+            h.refresh_spans();
+            at += 16;
+            keep::copy(records, 2, at);
+            at
+        };
+        let at = elsewhere(&mut records, 0);
+        assert_eq!(cached(), [keep, keep], "keep {keep}");
+        // The first unordered view of the depth texture makes its twin.
+        let uav: [u32; 3] = records[UAV * 8..][..3].try_into().unwrap();
+        records[(at + 2) * 8..][..3].copy_from_slice(&uav);
+        keep::check(&h, &heap, at);
+        let plane = heap.heap.borrow()[&(at + 2)];
+        assert_ne!(plane, (*depth, u32::MAX), "the unordered view shows a plane of the twin");
+        let at = elsewhere(&mut records, 1);
+        keep::check(&h, &heap, at);
+        assert_eq!(heap.heap.borrow()[&at], plane, "keep {keep}: the colour read follows the twin");
+        assert_eq!(heap.heap.borrow()[&0], plane, "keep {keep}: and so does the entry written before it");
+        // The colour texture is made again without its top two levels.
+        h.set_dropped_levels(COLOUR, 2, 3);
+        let at = elsewhere(&mut records, 2);
+        keep::check(&h, &heap, at);
+        let levels = |i: usize| match detail(i) {
+            Some(EntryDetail::Image(Some(view), _)) => Some(view.mips),
+            _ => None,
+        };
+        assert_eq!(levels(at + 1), Some((0, 3)), "keep {keep}: the view maps onto the levels left");
+        // Given up under the texture budget: its record shows nothing.
+        h.evict_texture(COLOUR);
+        assert!(!keep::cached(&h, &heap, 1), "keep {keep}: an evicted texture leaves no snapshot");
+        let at = elsewhere(&mut records, 3);
+        keep::check(&h, &heap, at);
+        assert_eq!(heap.heap.borrow()[&(at + 1)], (0, 0), "keep {keep}");
+        // Made again, with all its levels.
+        h.register_texture(COLOUR, &Rc::new(77));
+        h.set_dropped_levels(COLOUR, 0, 0);
+        let at = elsewhere(&mut records, 4);
+        keep::check(&h, &heap, at);
+        assert_eq!((heap.heap.borrow()[&(at + 1)], levels(at + 1)), ((77, u32::MAX), Some((2, 4))), "keep {keep}");
+        // Covered by a later placement: nothing again.
+        let at_made = at;
+        h.cover_texture(COLOUR);
+        let at = elsewhere(&mut records, 5);
+        keep::check(&h, &heap, at);
+        assert_eq!(heap.heap.borrow()[&(at + 1)], (0, 0), "keep {keep}");
+        assert_eq!(heap.heap.borrow()[&(at_made + 1)], (0, 0), "keep {keep}: the entry that showed it is cleared");
+        seen.push((keep::entries(&heap, 150), (0..150).map(detail).collect::<Vec<_>>()));
+        records[16 * 8..UAV * 8].fill(0);
+    }
+    assert!(seen[0] == seen[1], "the keeping host's entries differ");
 }
 
 /// `BAREMETAL_MIRROR_CACHE_KEEP` (#537): a view over two mappings of one pool run stays while
@@ -649,8 +742,8 @@ fn a_released_pool_leaves_no_kept_snapshot() {
 
 /// `BAREMETAL_MIRROR_CACHE_KEEP` (#537): a host that keeps untouched snapshots against one that
 /// drops them all at every pool-table change, over the same title records through random record
-/// writes, remaps, unmaps, pool releases, span changes and buffer and texture releases and
-/// replacements: after every step the same backend entries with their details, stamps, pending
+/// writes, remaps, unmaps, pool releases, span changes, buffer and texture releases and
+/// replacements, dropped levels, evictions and depth twins: after every step the same backend entries with their details, stamps, pending
 /// retries and per-entry notes. And the keeping host does replay where the other decodes.
 #[test]
 fn kept_snapshots_match_the_dropping_host_through_random_changes() {
@@ -659,6 +752,7 @@ fn kept_snapshots_match_the_dropping_host_through_random_changes() {
     const N: usize = 300;
     const BUFFER: usize = 0x5000_0110;
     const TEXTURES: [usize; 2] = [0x5000_0120, 0x5000_0130];
+    const DEPTH: usize = 0x5000_0140;
     let pools = keep::pools();
     let mut records = vec![0u32; N * 8];
     // The records the title copies from: general-path views that repeat (typed views of title
@@ -670,6 +764,11 @@ fn kept_snapshots_match_the_dropping_host_through_random_changes() {
         View::Shader(BUFFER, None),
         View::Shader(BUFFER, Some([41, 1, 0, 0, 4, 0, 16, 0, 0, 0])),
         View::Constant(0, 256),
+        // A view of some levels of a texture, and a colour read and an unordered view of a
+        // depth texture (the unordered one makes its twin).
+        View::Shader(TEXTURES[0], Some([28, 4, 0, 0, 2, 4, 0, 0, 0, 0])),
+        View::Shader(DEPTH, Some([41, 4, 0, 0, 0, 1, 0, 0, 0, 0])),
+        View::Unordered(DEPTH, 0, Some([41, 4, 0, 0, 0, 0, 0, 0, 0, 0])),
         placed_typed(A + 0x10000 - 128, 64),
         placed_typed(A + 0x40000 - 128, 64),
         placed_typed(B + 0x20000 - 128, 64),
@@ -691,6 +790,10 @@ fn kept_snapshots_match_the_dropping_host_through_random_changes() {
             let texture = h.texture(&TextureDesc::d2(Format::Rgba8Unorm, 8, 8)).unwrap();
             h.register_texture(key, &texture);
         }
+        let desc = TextureDesc::d2(Format::D32Float, 8, 8);
+        let depth = h.texture(&desc).unwrap();
+        h.register_texture(DEPTH, &depth);
+        h.register_depth(DEPTH, &depth, &desc);
         (h, heap)
     }).collect();
     let state = |(h, heap): &(NativeHost<Recording>, Rc<NativeHeap<Recording>>)| {
@@ -728,7 +831,7 @@ fn kept_snapshots_match_the_dropping_host_through_random_changes() {
             records[i * 8..][..3].copy_from_slice(&words);
         }
         // The title's world moves about one step in two.
-        let (change, chunk) = (next() % 24, next() % 4 * 0x10000);
+        let (change, chunk) = (next() % 28, next() % 4 * 0x10000);
         let (table, width) = (next() % N, 1 + next() % 40);
         for (h, heap) in &hosts {
             match change {
@@ -750,10 +853,21 @@ fn kept_snapshots_match_the_dropping_host_through_random_changes() {
                 8 => h.memory.mapped(A as usize + 0x40000, 0x10000, &pools[2], 0x30000),
                 9 => h.memory.mapped(A as usize + 0x40000, 0x10000, &pools[3], 0),
                 10 => h.release_resource(TEXTURES[step % 2]),
+                // Top levels dropped or back, a texture given up under the budget, and the
+                // depth texture made again (its twin goes).
+                11 => h.set_dropped_levels(TEXTURES[0], step % 3, 3),
+                12 => h.evict_texture(TEXTURES[step % 2]),
+                13 => {
+                    let desc = TextureDesc::d2(Format::D32Float, 8, 8);
+                    let depth = h.texture(&desc).unwrap();
+                    h.register_texture(DEPTH, &depth);
+                    h.register_depth(DEPTH, &depth, &desc);
+                }
                 _ => {}
             }
             // As `execute` starts a submission.
             h.refresh_spans();
+            h.flush_twin_remirror();
             h.follow_title_pages();
             h.forget_released();
             h.prep_scope.set(h.prep_scope.get() + 1);
@@ -770,6 +884,41 @@ fn kept_snapshots_match_the_dropping_host_through_random_changes() {
     }
     let (kept, dropped) = (hosts[0].0.backend.replays.get(), hosts[1].0.backend.replays.get());
     assert!(kept > dropped + 500, "the keeping host must replay where the other decodes: {kept} against {dropped}");
+}
+
+/// `BAREMETAL_TRACE_MIRROR_KEEP_CHECK`: a replay of a kept snapshot is decoded again and the two
+/// compared. A kept snapshot that agrees is counted as checked; one made to disagree (the
+/// texture under its resource swapped behind the host's back, with no new registration) is
+/// counted as differing, and the entry ends as the decode left it.
+#[test]
+fn the_kept_snapshot_check_finds_a_replay_that_differs_from_a_decode() {
+    use crate::descriptor::View;
+    use keep::B;
+    const TEXTURE: usize = 0x5000_0090;
+    let pools = keep::pools();
+    let mut records = vec![0u32; 64 * 8];
+    crate::descriptor::record(records.as_mut_ptr() as u64, View::Shader(TEXTURE, None));
+    let (h, heap) = keep::host(true, &mut records, 64);
+    let texture = h.texture(&TextureDesc::d2(Format::Rgba8Unorm, 8, 8)).unwrap();
+    h.register_texture(TEXTURE, &texture);
+    keep::check(&h, &heap, 0);
+    super::super::mirror_cost::check_kept_for_test(true);
+    let line = super::super::mirror_cost::capture(|| {
+        // Kept across a change elsewhere, replayed in a fresh entry: checked, the same.
+        h.memory.mapped(B as usize, 0x10000, &pools[2], 0);
+        keep::copy(&mut records, 1, 16);
+        keep::check(&h, &heap, 16);
+        assert_eq!(heap.heap.borrow()[&16], (*texture, u32::MAX));
+        // The texture swapped with no registration: the kept snapshot still shows the old one.
+        let other = h.texture(&TextureDesc::d2(Format::Rgba8Unorm, 16, 16)).unwrap();
+        h.resources.borrow_mut().insert(TEXTURE, Res::Texture(other.clone()));
+        h.memory.mapped(B as usize, 0x10000, &pools[1], 0);
+        keep::copy(&mut records, 1, 32);
+        keep::check(&h, &heap, 32);
+        assert_eq!(heap.heap.borrow()[&32], (*other, u32::MAX), "the decode's result stands");
+    });
+    super::super::mirror_cost::check_kept_for_test(false);
+    assert!(line.contains("kept_checked_image=2 kept_differed_image=1"), "{line}");
 }
 
 /// The steady world's descriptor work a frame, in the mix measured on an M5 Air (#537): about
