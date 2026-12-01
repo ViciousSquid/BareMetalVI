@@ -357,6 +357,147 @@ fn fresh_ring_while_streaming_benchmark() {
     }
     samples.sort_by(f64::total_cmp);
     println!("fresh ring while streaming N={N} M={M} maps={MAPS}: median {:.1} ns/mirror; samples {samples:.1?}", samples[3]);
+/// `BAREMETAL_TRACE_MIRROR_COST`: each timed mirror is counted under what it turned out to be, a
+/// table's compare pass once with its entries, and a table skipped as clean apart.
+#[test]
+fn the_cost_trace_counts_each_mirror_by_its_kind() {
+    use crate::descriptor::View;
+    const A: u64 = 0x7000_0000;
+    const TEXTURE: usize = 0x5000_0040;
+    let h = NativeHost::new(Recording::default());
+    h.memory.mapped(A as usize, 65536, &PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None }, 0);
+    let texture = h.texture(&TextureDesc::d2(Format::Rgba8Unorm, 8, 8)).unwrap();
+    h.register_texture(TEXTURE, &texture);
+    let mut records = vec![0u32; 48 * 8];
+    let start = records.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 48).unwrap();
+    // Table 0: three plain buffer views, bytes that are no view, a texture view. Table 16: the
+    // same texture view in a fresh entry, and one more buffer view.
+    for i in 0..3 {
+        crate::descriptor::record(start + i * 32, View::Constant(A + i * 256, 256));
+    }
+    records[3 * 8..][..3].copy_from_slice(&[0xdead_beef, 1, 2]);
+    crate::descriptor::record(start + 4 * 32, View::Shader(TEXTURE, None));
+    crate::descriptor::record(start + 16 * 32, View::Shader(TEXTURE, None));
+    crate::descriptor::record(start + 17 * 32, View::Constant(A + 4096, 256));
+    let _scope = h.clean_tables.begin(true);
+    let line = super::super::mirror_cost::capture(|| {
+        h.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], None);
+        h.remirror_tables(&[Some(Root::Table(heap.clone(), 16))], None);
+        // Nothing moved: skipped as clean.
+        h.remirror_tables(&[Some(Root::Table(heap.clone(), 16))], None);
+    });
+    // Each sampled piece stands for sixteen (one check in sixteen is timed in a run).
+    let count = |kind: &str| {
+        let at = line.find(&format!(" {kind}=")).unwrap_or_else(|| panic!("no {kind} in: {line}"));
+        line[at + kind.len() + 2..].split('x').next().unwrap().parse::<u64>().unwrap() / 16
+    };
+    assert_eq!((count("quick_buffer"), count("quick_nothing"), count("image"), count("replay")), (4, 1, 1, 1), "{line}");
+    assert_eq!((count("compare"), count("classify"), count("table"), count("clean")), (2, 7, 2, 1), "{line}");
+    assert!(line.contains("tables=3 ") && line.contains(" compared=512 "), "{line}");
+    for kind in ["typed=", "null=", "failed=", "other="] {
+        assert!(!line.contains(kind), "{line}");
+    }
+    // The second line: the texture view decoded because the cache had no snapshot of it, then
+    // replayed from one.
+    assert!(line.contains(" image_cold=16 ") && line.ends_with(" replay_hit=16"), "{line}");
+}
+
+/// The steady world's descriptor work a frame, in the mix measured on an M5 Air (#537): about
+/// 9,400 tables checked over 16 entries, 8 of them fresh records in a ring heap: half plain buffer
+/// views (the quick path), a fifth bytes that are no view, the rest views the general path
+/// writes (typed buffer views, textures, the null view) drawn from about 3,000 that repeat, so
+/// most replay from the mirror cache. The title's stores are plain copies of records made before
+/// the timed part. `BENCH_FRAMES` sets the frames timed (8); with `BAREMETAL_TRACE_MIRROR_COST=1`
+/// the cost trace's line is printed too (and its clock reads are in the time).
+#[test]
+#[ignore = "CPU benchmark: run --release --ignored --nocapture"]
+fn world_mix_mirror_benchmark() {
+    use crate::descriptor::View;
+    use std::{hint::black_box, time::Instant};
+    const TABLES: usize = 9_400;
+    const SLOTS: usize = 1_245_184;
+    const BUFFERS: usize = 65_536;
+    const GENERAL: usize = 3_000;
+    const A: u64 = 0x7000_0000;
+    let frames: usize = std::env::var("BENCH_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+    let mut h = NativeHost::new(Recording::default());
+    (h.dense_entries, h.record_loads, h.fast_buffers, h.cache_mirrors, h.table_clean) = (true, true, true, true, true);
+    let pool = PoolInfo { id: 1, base: 0x3000_0000, len: BUFFERS * 256, memory_entry: None };
+    h.memory.mapped(A as usize, pool.len, &pool, 0);
+    let mut records = vec![0u32; SLOTS * 8];
+    let start = records.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, SLOTS).unwrap();
+    // The records the title copies from: made once, as its own view calls would.
+    let mut staging = vec![[0u32; 3]; BUFFERS + GENERAL];
+    let at = |i: usize, staging: &mut Vec<[u32; 3]>| staging.as_mut_ptr().wrapping_add(i) as u64;
+    for i in 0..BUFFERS {
+        crate::descriptor::record(at(i, &mut staging), View::Constant(A + (i * 256) as u64, 256));
+    }
+    for i in 0..GENERAL {
+        let view = match i % 10 {
+            // Typed (4-byte structured) views over title memory.
+            0..5 => {
+                let mut res = [0; 14];
+                res[0] = 1;
+                let mut d = [0; 16];
+                let address = A + (i * 4096) as u64;
+                (d[1], d[6], d[7], d[10], d[11]) = (1, 8, 4, address as u32, (address >> 32) as u32);
+                View::Placed(false, res, d)
+            }
+            // Textures.
+            5..8 => {
+                let key = 0x5000_0000 + i * 16;
+                let texture = h.texture(&TextureDesc::d2(Format::Rgba8Unorm, 8, 8)).unwrap();
+                h.register_texture(key, &texture);
+                View::Shader(key, None)
+            }
+            // The null view, at a few sizes.
+            _ => View::Constant(0, 64 + (i as u32 % 50) * 16),
+        };
+        crate::descriptor::record(at(BUFFERS + i, &mut staging), view);
+    }
+    let mut seed = 0x243f6a8885a308d3u64;
+    let (mut buffer, mut serial, mut cursor) = (0usize, 0u32, 0usize);
+    let mut samples = Vec::new();
+    let mut changed = 0u64;
+    for frame in 0..frames + 2 {
+        let (before, writes) = (Instant::now(), h.backend.writes.get() + h.backend.replays.get());
+        for table in 0..TABLES {
+            if table % 324 == 0 {
+                h.prep_scope.set(h.prep_scope.get() + 1);
+                h.clean_tables.invalidate(start, 0, usize::MAX);
+            }
+            if cursor + 16 > SLOTS { cursor = 0; }
+            for k in 0..8 {
+                let words = match (k, table % 2) {
+                    (0..4, _) => { buffer = (buffer + 1) % BUFFERS; staging[buffer] }
+                    (4, _) | (5, 1) => { serial += 1; [0xdead_beef, serial, 7] }
+                    _ => {
+                        seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+                        staging[BUFFERS + seed as usize % GENERAL]
+                    }
+                };
+                records[(cursor + k) * 8..][..3].copy_from_slice(&words);
+            }
+            h.remirror_tables(black_box(&[Some(Root::Table(heap.clone(), cursor))]), None);
+            cursor += 8;
+        }
+        // The first two frames fill the mirror cache.
+        if frame >= 2 {
+            samples.push(before.elapsed().as_nanos() as f64 / 1e6);
+            changed += h.backend.writes.get() + h.backend.replays.get() - writes;
+        }
+    }
+    samples.sort_by(f64::total_cmp);
+    let median = samples[samples.len() / 2];
+    println!(
+        "world mix: median {median:.2} ms a frame ({:.1} ns a fresh record, {} fresh a frame; backend writes {} a frame); quick {} replays {}; samples {samples:.2?}",
+        median * 1e6 / (TABLES * 8) as f64, TABLES * 8, changed / frames as u64, h.quick_mirrored.get(), h.backend.replays.get(),
+    );
+    if super::super::mirror_cost::on() {
+        println!("cost trace: {}", super::super::mirror_cost::summary((frames + 2) as u64));
+    }
 }
 
 /// Stable bound tables between draws, with a first scan at each submission boundary.

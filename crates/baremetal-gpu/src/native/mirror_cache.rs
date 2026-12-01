@@ -104,6 +104,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return Err(Miss::Stale);
         }
         self.observe_cache_record(record);
+        super::super::mirror_cost::note_replayed();
         self.backend.write_descriptor(&heap.heap, index, &c.entry);
         if let Some(pages) = &*heap.addresses.borrow() {
             pages.write_at(8 * index, &c.address);
@@ -127,6 +128,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         if self.trace_mirrors { frame_time::count(Metric::MirrorCached, 1); }
         Ok(())
+    }
+
+    /// What the cache holds of `record` for a mirror into `heap` now, as [`Self::cached_mirror`]
+    /// would judge it, without changing the cache (`BAREMETAL_TRACE_MIRROR_COST`).
+    pub(super) fn cache_why(&self, heap: &NativeHeap<B>, record: [u8; 12], memory: u64, epoch: u64) -> super::super::mirror_cost::Why {
+        use super::super::mirror_cost::Why;
+        let cache = self.mirror_cache.borrow();
+        let Some(c) = cache.get(&record).filter(|c| c.kind == heap.kind) else { return Why::Cold };
+        if !c.stamp.fixed_null && c.stamp.memory != memory {
+            return match (c.title, c.image) {
+                (Some((addr, len, Some(signature))), _) => {
+                    if self.alias_signature(addr, len) == Some(signature) { Why::SamePages } else { Why::MovedPages }
+                }
+                (_, Some(_)) => Why::Texture,
+                _ => Why::OtherMemory,
+            };
+        }
+        if !self.stamp_current(&c.stamp, memory, epoch) { return Why::Resource; }
+        if c.span.is_some_and(|(key, version)| self.spans.borrow().get(&key).is_none_or(|s| s.version != version)) {
+            return Why::Span;
+        }
+        Why::Hit
     }
 
     pub(super) fn cache_mirror(&self, heap: &NativeHeap<B>, index: usize, stamp: &Rc<MirrorStamp>, view: &crate::descriptor::View) {

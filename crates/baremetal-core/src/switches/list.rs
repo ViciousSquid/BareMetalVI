@@ -389,6 +389,8 @@ super::switches! {
         "Seconds between memory-by-kind log lines; 0 or a non-number means 10";
     TRACE_MESH_COUNTS: Bool = "off", Gpu, Diagnostic, Set,
         "Logs mesh dispatch group counts and count-buffer values read from title memory, with a tally";
+    TRACE_MIRROR_COST: Bool = "off", Gpu, Diagnostic, Set,
+        "Times one descriptor table check in 16 and logs what finding and each kind of mirror cost a frame";
     TRACE_MISSING: Int = "unset", Gpu, Diagnostic, Value,
         "Logs the first calls of unimplemented object methods; value: bytes shown behind argument 3 (0x40)";
     TRACE_MISSING_CALLS: Int = "12", Gpu, Diagnostic, Value,

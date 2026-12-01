@@ -1522,6 +1522,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if gone.is_empty() {
             return;
         }
+        super::mirror_cost::released();
         // Purge cached descriptor snapshots from earlier pool-table generations now so
         // `mirror_cache` cannot pin a released pool's or stale alias's buffer across unmap.
         self.mirror_cache.borrow_mut().retain(|record, c| {
@@ -3411,11 +3412,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         let _remirror = Timer::counted(Metric::Remirror, Metric::Remirrors);
         let pool_gen = self.memory.generation();
+        super::mirror_cost::generation(pool_gen);
         // `BAREMETAL_TRACE_DESCRIPTORS`: each entry mirrored again counted by why (#15).
         let trace = super::descriptor_trace::on();
         let program = binding.map_or("no binding", |b| &*b.name);
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
+            // `BAREMETAL_TRACE_MIRROR_COST` (#537): this check timed, one in sixteen.
+            let timed = super::mirror_cost::table();
+            let (timed_inside, timed_nested) = (std::cell::Cell::new(0u64), std::cell::Cell::new(0u64));
             let mut checked = 0;
             let mut causes = super::descriptor_trace::Causes::default();
             let step = Self::step(h.kind) as usize;
@@ -3453,6 +3458,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     frame_time::count(Metric::TableEntriesSkipped, end.saturating_sub(*at) as u64);
                 }
                 super::descriptor_trace::clean(h.start, slot, (*at, end));
+                if let Some(start) = timed {
+                    super::mirror_cost::piece(super::mirror_cost::Kind::Clean, start, std::time::Instant::now(), 0, 0);
+                }
                 continue;
             }
             #[cfg(target_os = "macos")]
@@ -3497,9 +3505,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if super::silent::on() {
                     super::silent::used("table-view", program, slot as u32);
                 }
+                // What the cache holds of a general mirror's record, asked before it runs and
+                // outside its time.
+                let before = timed.map(|_| std::time::Instant::now());
+                let why = (before.is_some() && matches!(kind, Quick::General) && self.cache_mirrors)
+                    .then(|| self.cache_why(h, record, pool_gen, res_gen));
+                let began = timed.map(|_| {
+                    // A replay noted by an earlier mirror that was not timed (a device write's).
+                    super::mirror_cost::take_replayed();
+                    std::time::Instant::now()
+                });
                 let quick_done = self.mirror_quick(h, index, record, kind, pool_gen, res_gen);
                 #[cfg(target_os = "macos")]
                 if quick_done.is_some() && self.trace_mirrors { frame_time::count(Metric::Mirrors, 1); }
+                let quick_taken = quick_done.is_some();
                 // shortcut: views of resources the host has not realized yet are not made here
                 // (`glue::mirror` does that for device writes); such an entry stays as it was.
                 let result = if let Some(done) = quick_done {
@@ -3511,6 +3530,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 } else {
                     self.mirror(handle)
                 };
+                if let (Some(before), Some(began)) = (before, began) {
+                    let ended = std::time::Instant::now();
+                    let cost = self.cost_kind(record, kind, quick_taken, &result);
+                    super::mirror_cost::piece(cost, began, ended, 0, 0);
+                    if let Some(why) = why {
+                        super::mirror_cost::general(cost, why, matches!(result, Ok(false)));
+                    }
+                    timed_inside.set(timed_inside.get() + before.elapsed().as_nanos() as u64);
+                    timed_nested.set(timed_nested.get() + 1);
+                }
                 match result {
                     Ok(true) => {
                         if trace { causes.made += 1; }
@@ -3550,6 +3579,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let mut quick = self.quick.take();
                 quick.clear();
                 let classified = self.resources_epoch.get();
+                let compare_began = timed.map(|_| std::time::Instant::now());
+                let (mut classify_inside, mut classify_nested) = (0u64, 0u64);
                 {
                     let mirrored = h.mirrored.borrow();
                     let pending = h.pending_mirror.borrow();
@@ -3565,9 +3596,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         if current || pending.get(&index) == Some(&(record, pool_gen, classified)) {
                             continue;
                         }
+                        let began = timed.map(|_| std::time::Instant::now());
                         let views = views.get_or_insert_with(crate::descriptor::view_records);
                         quick.push((index, record, Self::classify(views.get(record), &resources)));
+                        if let Some(began) = began {
+                            super::mirror_cost::piece(super::mirror_cost::Kind::Classify, began, std::time::Instant::now(), 0, 0);
+                            classify_inside += began.elapsed().as_nanos() as u64;
+                            classify_nested += 1;
+                        }
                     }
+                }
+                if let Some(began) = compare_began {
+                    super::mirror_cost::compared(began, std::time::Instant::now(), classify_inside, classify_nested, (end - *at) as u64);
+                    timed_inside.set(timed_inside.get() + began.elapsed().as_nanos() as u64);
+                    timed_nested.set(timed_nested.get() + 1);
                 }
                 exact_from = end;
                 for &(index, record, kind) in &quick {
@@ -3600,11 +3642,35 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if complete && whole && dependencies == (table_clean::Dependencies {
                 memory: self.memory.generation(), resources: self.resources_epoch.get(), spans: self.spans_made.get(),
             }) { self.clean_tables.mark(table, dependencies); }
+            if let Some(start) = timed {
+                super::mirror_cost::piece(super::mirror_cost::Kind::Table, start, std::time::Instant::now(), timed_inside.get(), timed_nested.get());
+            }
             causes.reads_failed = reads_failed;
             super::descriptor_trace::record(h.start, slot, (*at, end), checked, &causes);
             if let Some(from) = past_from {
                 super::descriptor_trace::past_bound(h.start, (end - from) as u64, &past);
             }
+        }
+    }
+
+    /// What a timed mirror was, for `BAREMETAL_TRACE_MIRROR_COST`: asked after it ran, outside
+    /// its time. `quick`: what the check classified it as; `quick_taken`: the quick path did it.
+    fn cost_kind(&self, record: [u8; 12], quick: Quick, quick_taken: bool, result: &Result<bool, String>) -> super::mirror_cost::Kind {
+        use super::mirror_cost::Kind;
+        let replayed = super::mirror_cost::take_replayed();
+        if result.is_err() { return Kind::Failed; }
+        if quick_taken {
+            return if matches!(quick, Quick::Buffer { .. }) { Kind::QuickBuffer } else { Kind::QuickNothing };
+        }
+        if replayed { return Kind::Replay; }
+        let Some(view) = crate::descriptor::view_record(record) else { return Kind::Other };
+        let resources = self.resources.borrow();
+        match decode(&view, &resources) {
+            Some(Decoded::Buffer { addr: 0, .. }) => Kind::Null,
+            Some(Decoded::Buffer { .. }) if typed_buffer(&view, &resources).is_some() => Kind::Typed,
+            Some(Decoded::Buffer { .. }) => Kind::Buffer,
+            Some(Decoded::Image { .. }) => Kind::Image,
+            _ => Kind::Other,
         }
     }
 
