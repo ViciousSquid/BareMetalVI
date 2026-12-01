@@ -109,6 +109,55 @@ Four runs one after another, off, on, on, off, the same binary (`35964642`), the
 - **Failed mirrors** are as rare with the switch as without (a sampled one in 5 of K3's 11 lines and in 5 of K4's 10, none in K1 or K2).
 - The Mac was warm throughout (E1, cool, was 215 ms with the same switches as K1 and K4).
 
+## Walking runs with the check, and the quick path split in the game (2026-12-01, 00:52 to 01:08 UTC)
+
+Three attended runs on one route (turn round, walk forward, turn back, walk back to the start), the cost trace on, no frame-time trace, binary from `aea4e295` (the work branch with PR #648's logic); three ambient passes encoded, exit code 0, no refused shaders or GPU errors in each. Logs: `runs/20261201-005238-gjoPOC` (S1), `-010002-E2jUp5` (S2), `-010434-4GCa1k` (S3). The owner cannot go far at 4 fps, so this is movement inside the opening scene, not travel through the world.
+
+**The check (S1: the switch on with `BAREMETAL_TRACE_MIRROR_KEEP_CHECK=1`).** Every replay of a snapshot that had been kept across a pool-table change was followed by a decode of the same record into the same entry, and the two compared (the words the GPU reads, the stamp, the followed range, span, typed and image notes, twin notes).
+
+| | Texture views | Typed buffer views | Differed |
+|---|---:|---:|---:|
+| Whole run: launch, the world loading, the cell, the walk (2,432 frames) | 828,023 | 425,916 | **0** |
+| Of that, the walk (512 frames) | 504,947 | 258,605 | **0** |
+
+The owner saw nothing wrong in the picture in any of the three runs.
+
+**The three runs, a frame, during the walk:**
+
+| | S1: on, with the check | S2: off | S3: on |
+|---|---:|---:|---:|
+| Frames in the window | 512 | 448 | 384 |
+| Frame, median (mean) | 251 ms (281) | 265 ms (274) | 270 ms (278) |
+| Pool-table changes / pools released | 1.44 / 0 | 1.41 / 0 | 1.24 / 0 |
+| Snapshots kept / dropped at those changes | 7,412 / 20 | 0 / 1,670 | 8,327 / 16 |
+| Texture views: replayed / decoded | 5,656 / 1,047 | 4,861 / 1,754 | 5,832 / 1,019 |
+| Typed buffer views: replayed / decoded | 10,528 / 1,634 | 9,818 / 1,990 | 10,607 / 1,565 |
+| Other replays (null views mostly) | 4,318 | 4,209 | 4,488 |
+| Decoded with no snapshot: texture / typed | 1,024 / 1,565 | 1,744 / 1,932 | 1,016 / 1,504 |
+| Decoded with a snapshot of an earlier generation still there | 38 | 16 | 7 |
+| Decoded because the resource changed | 54 | 52 | 57 |
+| Failed mirrors (in the sampled tables) | 0 | 0 | 0 |
+| A texture decode, each | 0.6 us | 3.5 us | 0.55 us |
+| Mirror path (the trace's sum, less the split parts) | 39.9 ms, with the check's decodes | 41.3 ms | 38.4 ms |
+
+- **Correctness: nothing found.** 1.25 million kept replays agreed with a decode, through the world's load and the walk.
+- **The mechanism holds while moving:** the decodes fall from 3,744 to 2,584 a frame and the dear texture decodes go (3.5 us each to 0.55).
+- **Frame time: this set shows no gain** (265 ms off, 270 ms on, medians). It is one run a side, off before on with the Mac warming (every per-entry time in S3 is above S2's), and windows of different length, so it neither confirms nor refutes the 6 % of the standing off, on, on, off set. That figure still rests on two runs a side with tracing on. The rules' evidence (three `bench.sh` runs a side, no tracing) does not exist.
+- **Not covered:** travel through streamed areas, pools being released (none was in any run here), and the typed views the backend replays when it makes texture-buffer views (`cached_typed`; same mapping dependency as the buffer view that was checked).
+
+**The quick path in the game (S2 and S3; half of the sampled tables time its four parts):** a plain buffer view costs 261 to 269 ns whole. The parts, by their measured shares: resolving the pool mapping 25 % (about 66 ns), dropping the old notes and writing the address, stride and title-range notes 28 % (74 ns), the Metal entry write 27 % (72 ns), the typed and image notes and the stamp 20 % (53 ns). **Nothing dominates.** Each part costs 2.5 to 7 times what it does in the Rosetta benchmark (9, 26, 40 for the fake write, 20 ns), and so do the replay (347 against 122 ns), the classifying (71 against 11 to 15) and the compare (20 against 8 ns an entry): the same factor everywhere says memory and heat, not one slow step.
+
+- **6 to 7 % of quick buffer views name a buffer object** (about 1,950 records a frame, classified at 154 to 163 ns against 69 to 71 for the others). The repeated resource lookups found by reading cost about 0.2 ms a frame here.
+- **The benchmark's replay pieces** (`quick_mirror_components_benchmark`, Rosetta): the cache's lookup by the 12 bytes 16 ns, classifying a record that then replays 8 ns, `forget_entry` 20 ns, of a 122 ns replay. A cache indexed by view index would save about a fifth of a replay, about 1 ms a frame in the game by the same factor.
+
+**The path with the switch on (S3), a frame, largest first:** plain buffer views 9.4 ms (35,100 at 269 ns), replays 7.3 ms (21,000 at 347 ns), classifying 5.4 ms, per-table work 4.8 ms, comparing 3.1 ms, the decodes left 2.7 ms, records that are no view 1.4 ms: about 34 ms, spread over 80,000 entries at 0.25 to 0.35 us each.
+
+**What follows for the next step (mine, from these figures):**
+1. No single operation in the quick path is worth a switch by itself: the candidates found each save 0.2 to 1 ms of a 265 ms frame (one resource lookup in place of five; a cache indexed by view index; a cheaper hash for the clean-table map).
+2. The one structural candidate is one packed state record a slot in place of about ten side tables: the notes and the stamp are 48 % of a quick mirror and a like share of a replay, so halving them would be worth about 4 ms a frame. That is an estimate, the benchmark cannot show it (its memory is warm), and it is a large change to files the rules cap at 50 lines a pull request. Not started.
+3. The same host code costs 2.1 to 2.7 times more under Rosetta than native arm64 in every benchmark here (92 to 197 ns, 85 to 122, 8 to 11 to 15). Running the host natively would do more for this path than anything inside it.
+4. The mirror path is now about 34 ms of a 265 ms frame. E2's counters put texture sync at about 120 ms of the same frame (`sync_probe` 56, `hold_sync` 50, `sync_prepare` 16): the next expensive thing is there, not in descriptors.
+
 ## 1. The pipeline as it is, and where it spends
 
 **How a descriptor reaches the GPU.** When the title makes a view, the host writes a 12-byte record into the 32-byte slot: a tag, a dense index into the host's view list, and that entry's generation (`descriptor.rs`, `record`). Equal views share one index. The title then copies slots into its shader-visible heap with plain stores, which no call reports. At every draw and dispatch, when the work is encoded (`NativeHost::prep`, from `execute`), `remirror_tables` checks each bound table over `max(16, what the shaders' metadata counts)` entries: it reads each record, compares it with the entry's stamp (the record last mirrored, the pool-table generation and the resource epoch), and mirrors the ones that differ. A table already checked in the same `execute` with nothing moved is skipped as clean.

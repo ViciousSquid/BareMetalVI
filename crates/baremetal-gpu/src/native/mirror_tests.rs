@@ -1049,6 +1049,31 @@ fn quick_mirror_components_benchmark() {
         }).collect());
         row("remirror_tables, a fresh entry (16 checked)", whole, false);
     }
+    // A general-path record served from the mirror cache (a typed view of title memory): what
+    // the table check and the replay spend on it, piece by piece.
+    let mut staging = vec![[0u32; 3]; 2048];
+    for i in 0..2048 {
+        crate::descriptor::record(staging.as_mut_ptr().wrapping_add(i) as u64, placed_typed(A + (i as u64) * 4096, 8));
+    }
+    let record = |i: usize| -> [u8; 12] {
+        let mut r = [0u8; 12];
+        for (n, word) in staging[i % 2048].iter().enumerate() { r[n * 4..][..4].copy_from_slice(&word.to_le_bytes()); }
+        r
+    };
+    let epoch = h.resources_epoch.get();
+    for i in 0..2048 { h.mirror_record(&heap, i, record(i), memory, epoch).unwrap(); }
+    assert!(h.mirror_cache.borrow().len() >= 2048);
+    println!("-- a typed view replayed from the mirror cache (ns an entry)");
+    let row = |label: &str, ns: f64| println!("  {label:44} {ns:7.1}");
+    {
+        let (views, resources) = (crate::descriptor::view_records(), h.resources.borrow());
+        row("classify (its result is not used by a replay)", time(&mut |i| { black_box(NativeHost::<Recording>::classify(views.get(record(i)), &resources)); }));
+    }
+    row("the cache's lookup by the record's 12 bytes", time(&mut |i| { black_box(h.mirror_cache.borrow().get(&record(i)).is_some()); }));
+    row("forget_entry (the stamp and 6 side tables)", time(&mut |i| NativeHost::<Recording>::forget_entry(&heap, i)));
+    let replays = h.backend.replays.get();
+    row("mirror_record, whole (a replay)", time(&mut |i| { h.mirror_record(&heap, i, record(i), memory, epoch).unwrap(); }));
+    assert_eq!(h.backend.replays.get() - replays, 7 * ops as u64, "every one replayed");
 }
 
 /// The steady world's descriptor work a frame, in the mix measured on an M5 Air (#537): about
