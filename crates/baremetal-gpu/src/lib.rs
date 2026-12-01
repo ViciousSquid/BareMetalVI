@@ -96,11 +96,9 @@ pub use baremetal_metal::gfx::stop_gpu;
 #[cfg(target_os = "macos")]
 pub use baremetal_metal::save_pipeline_archives;
 
-/// Window presentation signals shared with the native AppKit host.
+/// The window's visibility, for its presents (`baremetal_metal::present::set_window_hidden`).
 #[cfg(target_os = "macos")]
-pub use baremetal_metal::present::{
-    first_window_drawable_presented, set_window_hidden, watch_first_window_drawable,
-};
+pub use baremetal_metal::present::set_window_hidden;
 #[cfg(windows)]
 pub use watch::{
     Writing as KernelWrite, fault_tracking, title_memory_aliased, title_memory_remapped,

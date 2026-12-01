@@ -170,6 +170,3 @@ mod tests {
         assert_eq!(r.classify("rpcrt4.dll", &name("RpcServerRegisterIf")), None);
     }
 }
-
-#[cfg(test)]
-mod switch_rules_tests;

@@ -824,9 +824,10 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         for key in drew.into_iter().chain(t.host.take_gpu_written()) {
             t.gpu_written(key);
         }
-        // A queue that cannot be made yet still takes the work: the pump makes it when the work
-        // may run, or pays the work's value writes on the CPU (#532).
-        let _ = t.ensure_queue(queue as usize);
+        if t.ensure_queue(queue as usize).is_err() {
+            t.let_named_go(named);
+            return;
+        }
         let segments = segments(t);
         if unlocked {
             t.submit_synced(queue as usize, segments);
@@ -3304,7 +3305,6 @@ pub(crate) fn log_draw_counts(frame: u64) {
         tracing::info!(frame, typed_views, typed_views_live, "native typed buffer views");
     }
     super::descriptor_trace::log(frame);
-    super::mirror_cost::log(frame);
     // What copying GPU-written textures back costs (all of it under the title lock).
     if let Some(s) = with_title(|t| t.host.collecting_written().then(|| t.stats.clone())).flatten() {
         let (kib, cached_kib, us) = (s.copied_back_bytes >> 10, s.copied_back_cached_bytes >> 10, s.copy_back_time.as_micros() as u64);
@@ -6523,7 +6523,7 @@ fn deferred_memory_reclaim_runs_outside_title_lock_on_title_thread() {
     let Some((queue, gate, done)) = with_title(|t| {
         (
             t.host.backend.create_queue().unwrap(),
-            std::rc::Rc::new(t.host.backend.create_fence(0).unwrap()),
+            t.host.backend.create_fence(0).unwrap(),
             t.host.backend.create_fence(0).unwrap(),
         )
     }) else {

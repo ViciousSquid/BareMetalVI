@@ -141,7 +141,6 @@ struct ThreadTeb {
     teb: *mut u8,
     emergency_stack: *mut u8,
     tls_array: Box<[AtomicUsize; MAX_TLS_MODULES]>,
-    /// Initial TLS blocks and, on the lifted path, the guest stack.
     blocks: Vec<(*mut u8, Layout)>,
 }
 
@@ -168,10 +167,7 @@ impl ThreadTeb {
             tls_array[i].store(block as usize, Ordering::Relaxed);
             blocks.push((block, layout));
         }
-        #[cfg(target_arch = "x86_64")]
-        let (top, size) = stack_bounds();
-        #[cfg(not(target_arch = "x86_64"))]
-        let (top, size) = alloc_guest_stack(&mut blocks);
+        let (top, size) = guest_stack_bounds();
         let put = |off: usize, v: usize| {
             // SAFETY: inside the TEB block.
             unsafe { teb.add(off).cast::<usize>().write(v) }
@@ -288,16 +284,21 @@ fn stack_bounds() -> (usize, usize) {
     }
 }
 
-/// Lifted code uses a separate stack, owned by the thread along with its TEB.
+/// The stack title code runs on. Under Rosetta it is the thread's own; the arm64 host runs lifted
+/// code on a separate guest stack (`baremetal-rt`), which this allocates: lazily committed, never freed.
+#[cfg(target_arch = "x86_64")]
+fn guest_stack_bounds() -> (usize, usize) {
+    stack_bounds()
+}
+
 #[cfg(not(target_arch = "x86_64"))]
-fn alloc_guest_stack(blocks: &mut Vec<(*mut u8, Layout)>) -> (usize, usize) {
+fn guest_stack_bounds() -> (usize, usize) {
     const GUEST_STACK: usize = 16 << 20;
     let layout = Layout::from_size_align(GUEST_STACK, 0x4000).expect("layout");
-    // SAFETY: a nonzero layout. ThreadTeb::drop frees it after removing the thread from LIVE.
-    let lo = unsafe { alloc_zeroed(layout) };
-    assert!(!lo.is_null(), "out of memory for a guest stack");
-    blocks.push((lo, layout));
-    (lo as usize + GUEST_STACK, GUEST_STACK)
+    // SAFETY: a non-zero layout; leaked on purpose (the TEB's stack bounds point into it).
+    let lo = unsafe { alloc_zeroed(layout) } as usize;
+    assert!(lo != 0, "out of memory for a guest stack");
+    (lo + GUEST_STACK, GUEST_STACK)
 }
 
 /// Reads `gs:[8 * slot]` of the host's thread-specific data.

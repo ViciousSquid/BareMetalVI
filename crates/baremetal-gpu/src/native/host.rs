@@ -212,9 +212,6 @@ pub use mirror_cache::DescriptorBackend;
 pub struct NativeHost<B: DescriptorBackend> {
     pub backend: B,
     cache_mirrors: bool,
-    /// `BAREMETAL_MIRROR_CACHE_KEEP=1` (#537): a change of the pool table drops only the cached
-    /// snapshots it can have touched ([`Self::refresh_spans`]), not all of them.
-    cache_keep: bool,
     fast_buffers: bool,
     /// Heap buffer views one pool run holds are followed when the title's pages under them
     /// change ([`Self::follow_title_pages`]), unless `BAREMETAL_FOLLOW_POOL_VIEWS=0`.
@@ -313,9 +310,6 @@ pub struct NativeHost<B: DescriptorBackend> {
     failed: std::cell::Cell<u64>,
     /// Passes handed to the backend.
     passes: std::cell::Cell<u64>,
-    /// The value writes of submissions that never committed and waited for a fence value not yet
-    /// reached, oldest first ([`Self::pay_held_fills`]).
-    held_fills: RefCell<std::collections::VecDeque<HeldFills<B>>>,
     /// Buffer heap entries promoted lazily to `texture_buffer` views so far.
     typed_views: std::cell::Cell<u64>,
     /// With texture copy-back on: the keys dispatches had bound for unordered access, not yet
@@ -401,17 +395,9 @@ struct Span<B: GraphicsBackend> {
 /// still queued behind held work, and the GPU then faulted on the unmapped pages (docs/hang-notes.md).
 const SPAN_GRACE: u64 = 64;
 
-/// Released pools ([`NativeHost::held_pools`]): the pool-table generation of the release, the
-/// backend's work mark (updated after dirty heaps are flushed once `follow_title_pages` has
-/// rewritten or cleared stale heap entries), whether dirty heaps were flushed for this batch,
-/// the buffers (pool buffers and invalidated title aliases) kept alive, and the released pool ids.
-struct HeldPools<Buf> {
-    release_gen: u64,
-    mark: Option<u64>,
-    flushed: bool,
-    buffers: Vec<Rc<Buf>>,
-    ids: Vec<usize>,
-}
+/// Released pools ([`NativeHost::held_pools`]): the backend's work mark when the host heard of
+/// the release, the buffers that wrapped them, and their ids.
+type HeldPools<Buf> = (Option<u64>, Vec<Rc<Buf>>, Vec<usize>);
 
 /// Whether released pools held with work mark `mark` may go: once the work before the mark has
 /// finished (`done`); at once on a backend that cannot tell (`None`), as before.
@@ -491,15 +477,6 @@ impl<B: GraphicsBackend> Clone for Prep<B> {
             heap_ranges: self.heap_ranges,
         }
     }
-}
-
-/// The fills of a submission that never committed, held on the CPU until every fence it waited
-/// for reaches its value (#484).
-struct HeldFills<B: GraphicsBackend> {
-    waits: Vec<(Rc<B::Fence>, u64)>,
-    /// Title address, length and byte value of each fill, in queue order. The address is
-    /// resolved again when the fill is paid: the title may have unmapped it meanwhile.
-    fills: Vec<(u64, usize, u8)>,
 }
 
 /// What one command resolved to: title addresses are made into buffers here, kept alive until the
@@ -645,18 +622,6 @@ fn same_record(a: &[u8; 12], b: &[u8; 12]) -> bool {
     words(a) == words(b)
 }
 
-/// What a mirror left of an entry (`NativeHost::entry_state`).
-#[derive(Debug, PartialEq)]
-struct EntryState {
-    words: [u64; 3],
-    stamp: Option<MirrorStamp>,
-    title: Option<super::list::TitleView>,
-    span: Option<SpanRef>,
-    typed: (bool, bool),
-    shown: Option<usize>,
-    twins: (Option<usize>, Option<usize>, Option<usize>),
-}
-
 /// Descriptor bytes alone do not identify a GPU view: streaming can remap the
 /// same title address to another pool slice without changing the descriptor.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -714,7 +679,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         NativeHost {
             backend,
             cache_mirrors: std::env::var_os("BAREMETAL_MIRROR_CACHE").is_none_or(|v| v != "0"),
-            cache_keep: mirror_cache::keep_untouched(),
             mirror_cache: RefCell::default(),
             mirror_cache_limit: std::env::var("BAREMETAL_MIRROR_CACHE_LIMIT").ok().and_then(|n| n.parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(mirror_cache::CACHE_LIMIT),
             mirror_misses: RefCell::default(),
@@ -768,7 +732,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             cleared: std::cell::Cell::new(0),
             failed: std::cell::Cell::new(0),
             passes: std::cell::Cell::new(0),
-            held_fills: RefCell::default(),
             typed_views: std::cell::Cell::new(0),
             written: Default::default(),
             gpu_written: Default::default(),
@@ -1177,11 +1140,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
         }
-        // One lookup in the pool table, not a snapshot of all of it (`mapping_list`): streaming
-        // changes the table between draws, and a snapshot made again per change cost about a
-        // fifth of the remirror time in the world (#537). `generation` was read before the
-        // lookup, so a change after it only makes the hit below stale, never wrong.
-        let Some(m) = self.memory.mapping_at(addr) else { return Ok(None) };
+        let (generation, maps) = self.mapping_list();
+        let Some(i) = maps.partition_point(|m| m.at <= addr).checked_sub(1) else { return Ok(None) };
+        let m = maps[i];
         if !fits(&m) { return Ok(None); } // multi-mapping runs/spans use the established resolver
         let buf = self.pool_buffer(m.pool, m.base, m.pool_len as usize)?;
         let ptr = (m.base as u64 + m.offset + addr - m.at) as *const u8;
@@ -1239,7 +1200,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if since == generation {
             return;
         }
-        self.drop_moved_snapshots(since, generation);
+        self.mirror_cache.borrow_mut().retain(|record, c| {
+            let keep = c.current_memory(generation);
+            self.note_cache_removal(*record, keep);
+            keep
+        });
         // The spans whose range is mapped differently now (their buffers show the old pages).
         let mut stale: Vec<(usize, usize)> = Vec::new();
         let mut versions: HashMap<(usize, usize), u64> = HashMap::new();
@@ -1438,28 +1403,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         })
     }
 
-    /// Pays on the CPU the value writes of lists that will never reach the GPU (their queue has
-    /// no backend queue): as for a submission that never committed ([`Self::execute`]), no GPU
-    /// work of theirs is in flight, and a waiter on one has no other way to go on (#80, #532).
-    pub fn pay_fills_on_cpu(&self, lists: &[&NativeList<B>]) -> usize {
-        let mut paid = 0usize;
-        for c in lists.iter().flat_map(|l| &l.cmds) {
-            let Cmd::Fill { dst, len, value } = c else { continue };
-            match self.resolve_or_alias(*dst, *len as u64) {
-                Ok((_, ptr)) => {
-                    // SAFETY: the range lies inside a mapped pool's title memory: it resolved.
-                    unsafe { std::ptr::write_bytes(ptr.cast_mut(), *value, *len) };
-                    paid += 1;
-                }
-                Err(e) => lost_fill(c, &e),
-            }
-        }
-        if paid > 0 {
-            std::sync::atomic::fence(Ordering::Release);
-        }
-        paid
-    }
-
     /// Resolves the mapped prefix of `[addr, addr + len)` for a hardware vertex or index buffer
     /// view: uses the pool buffer directly when all mapped pages of the view follow linearly in one
     /// pool, wraps the title's own virtual pages via [`Self::title_alias`] when the mapped prefix
@@ -1524,9 +1467,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.own.borrow().range(..=(addr, usize::MAX)).next_back().is_some_and(|(_, entry)| addr < entry.stop)
     }
 
-    /// Drops what the host keeps of pools released since the last call: their buffers, invalidated
-    /// title aliases, cached descriptors, and reserved pair slots (free for other pools from now
-    /// on). [`Self::released_pools`] lists them.
+    /// Drops what the host keeps of pools released since the last call: their buffers, and their
+    /// view pairs (free for other pools from now on). [`Self::released_pools`] lists them.
     fn forget_released(&self) {
         let generation = self.memory.generation();
         if self.release_generation.replace(generation) == generation { return; }
@@ -1534,125 +1476,50 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if gone.is_empty() {
             return;
         }
-        super::mirror_cost::released();
-        // Purge cached descriptor snapshots from earlier pool-table generations now so
-        // `mirror_cache` cannot pin a released pool's or stale alias's buffer across unmap.
-        self.mirror_cache.borrow_mut().retain(|record, c| {
-            let keep = c.current_memory(generation);
-            self.note_cache_removal(*record, keep);
-            keep
-        });
-        let mut kept = Vec::new();
         // A wrap over pages of a released pool no longer matches the mappings there: later
-        // mirrors make new ones, while removed wraps stay in `held_pools` until GPU work finishes.
-        // The others stay, so a heap entry mirrored again reuses its wrap (dropping them all made
-        // a new 174 MB wrap at each release, while the old ones stayed alive in the heap entries
-        // and in-flight work: Metal's count rose by gigabytes).
-        {
-            let mut aliases = self.aliases.borrow_mut();
-            let mut stale = Vec::new();
-            for (&(base, end), (sig, g, _, _)) in aliases.iter_mut() {
-                if self.memory.signature(base, end - base) == Some(*sig) {
-                    *g = generation;
-                } else {
-                    stale.push((base, end));
-                }
+        // mirrors make new ones. The others stay, so a heap entry mirrored again reuses its wrap
+        // (dropping them all made a new 174 MB wrap at each release, while the old ones stayed
+        // alive in the heap entries and in-flight work: Metal's count rose by gigabytes).
+        // `generation` (above) is the table's now: a wrap that still matches is current again.
+        self.aliases.borrow_mut().retain(|&(base, end), (sig, g, _, _)| {
+            let ok = self.memory.signature(base, end - base) == Some(*sig);
+            if ok {
+                *g = generation;
             }
-            for key in stale {
-                if let Some((_, _, _, buf)) = aliases.remove(&key) {
-                    kept.push(buf);
-                }
-            }
-        }
+            ok
+        });
         *self.last_pool.borrow_mut() = Default::default();
-        let mut freed_pairs = Vec::new();
-        let contract_heap = {
+        let mut kept = Vec::new();
+        {
             let mut buffers = self.buffers.borrow_mut();
             let mut c = self.contract.borrow_mut();
             for &id in &gone {
                 kept.extend(buffers.remove(&id));
-                freed_pairs.extend(c.pairs.release(id));
-            }
-            c.heap.clone()
-        };
-        // Immediately overwrite released pair slots with the null view on every heap that already
-        // wrote pairs, so an idle heap (or one whose next shader lacks `memory`/`root_views`) does
-        // not retain the released pool's buffer in its residency set across `let_go_of_pool`.
-        if !freed_pairs.is_empty()
-            && let Ok(null) = self.null_view()
-        {
-            let clear_pairs = |heap: &NativeHeap<B>| {
-                let have = heap.pairs.get().1;
-                if have == 0 {
-                    return;
-                }
-                for &n in &freed_pairs {
-                    if (n as usize) < have {
-                        let index = addr::pair_index(heap.count as u32, n) as usize;
-                        for i in [index, index + 1] {
-                            self.backend.write_buffer(&heap.heap, i, &null.buf, null.ptr().cast_const(), 0);
-                        }
-                    }
-                }
-            };
-            for heap in self.heaps.borrow().iter() {
-                clear_pairs(heap);
-            }
-            if let Some(heap) = &contract_heap {
-                clear_pairs(heap);
+                c.pairs.release(id);
             }
         }
-        self.held_pools.borrow_mut().push_back(HeldPools {
-            release_gen: generation,
-            mark: self.backend.work_mark(),
-            flushed: false,
-            buffers: kept,
-            ids: gone.clone(),
-        });
+        self.held_pools.borrow_mut().push_back((self.backend.work_mark(), kept, gone.clone()));
         self.released.borrow_mut().extend(gone);
         self.let_go_of_pools();
     }
 
-    /// Lets go of released pools once heap entries have followed the release, dirty heap sets have
-    /// been reconciled into the backend's completion queue, and the work submitted before then has
-    /// finished: their buffers (and invalidated aliases), and the pools' own mappings
-    /// (`memory::let_go_of_pool`, which unmaps them). A buffer over a pool is reached by heap
-    /// entries and the residency set, which retain nothing, so unmapping a pool while a heap or
-    /// queued command buffer still references it faults the GPU ("MMU interrupt", docs/hang-notes.md).
+    /// Lets go of released pools once the work submitted before the host heard of their release
+    /// has finished: their buffers, and the pools' own mappings (`memory::let_go_of_pool`, which
+    /// unmaps them). A buffer over a pool is reached by heap entries and the residency set, which
+    /// retain nothing, so work queued behind slow frames could still write a pool the title had
+    /// freed; the GPU then faulted on the unmapped pages ("MMU interrupt", docs/hang-notes.md).
     fn let_go_of_pools(&self) {
-        let has_heaps = !self.heaps.borrow().is_empty();
-        let followed = self.followed.get();
-        let mut flushed_now = false;
         loop {
             let gone = {
                 let mut held = self.held_pools.borrow_mut();
-                let Some(front) = held.front_mut() else { break };
-                if has_heaps && followed < front.release_gen {
-                    break;
-                }
-                if !front.flushed {
-                    if !flushed_now {
-                        for heap in self.heaps.borrow().iter() {
-                            self.backend.flush_heap(&heap.heap);
-                        }
-                        if let Some(heap) = &self.contract.borrow().heap {
-                            self.backend.flush_heap(&heap.heap);
-                        }
-                        flushed_now = true;
-                    }
-                    front.mark = self.backend.work_mark();
-                    front.flushed = true;
-                }
-                if pool_may_go(front.mark, |m| self.backend.work_done(m)) {
-                    held.pop_front()
-                } else {
-                    None
+                match held.front() {
+                    Some(&(mark, ..)) if pool_may_go(mark, |m| self.backend.work_done(m)) => held.pop_front(),
+                    _ => None,
                 }
             };
-            let Some(batch) = gone else { break };
-            self.backend.reclaim_completed();
-            drop(batch.buffers);
-            for id in batch.ids {
+            let Some((_, buffers, ids)) = gone else { break };
+            drop(buffers);
+            for id in ids {
                 super::memory::let_go_of_pool(id);
             }
         }
@@ -1720,7 +1587,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let footprint = || 0usize;
         let measure = || (footprint(), self.backend.allocated_bytes());
         let before = (len >= LARGE_BYTES).then(measure);
-        let buf = Rc::new(self.backend.wrap_title_alias(base as *mut u8, (end - base) as usize).ok()?);
+        let buf = Rc::new(self.backend.wrap_title_memory(base as *mut u8, (end - base) as usize).ok()?);
         if let Some(before) = before {
             static BIG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if BIG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
@@ -1868,13 +1735,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let handle = heap.start + index as u64 * Self::step(heap.kind);
                 let result = self.mirror(handle);
                 if let Ok(false) = result {
-                    // The old buffer view's title mappings changed or disappeared and the slot's
-                    // record is no longer a valid view (e.g. zeroed or overwritten with foreign
-                    // bytes): clear the stale backend entry so a released pool or alias buffer is
-                    // not left retained in the heap or its residency set.
-                    heap.typed_pending.borrow_mut().set(index, false, false);
-                    heap.shows(index, None);
-                    self.backend.clear_entry(&heap.heap, index);
+                    // No longer a view the host can write (the title put another record there):
+                    // nothing to follow until it is one again.
                     heap.title_views.borrow_mut().remove(&index);
                 }
                 // Large views apart, so the few that matter are not lost among small ones.
@@ -1917,7 +1779,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let own_bytes: u64 = own.iter().map(|(&(start, _), entry)| entry.stop - start).sum();
         let own_wrapped = own.values().filter(|entry| entry.wrap.is_some()).count();
         let held = self.held_pools.borrow();
-        let held_pools: usize = held.iter().map(|b| b.ids.len()).sum();
+        let held_pools: usize = held.iter().map(|(_, _, ids)| ids.len()).sum();
         let depths = self.depths.borrow();
         let depth_bytes: u64 = depths.values().map(|(t, _)| self.backend.texture_bytes(t)).sum();
         let twins = self.twins.borrow();
@@ -2950,16 +2812,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Some(Ok(false))
             }
             Quick::Buffer { addr, size, key, constant, words } => {
-                // `BAREMETAL_TRACE_MIRROR_COST`: the four parts timed, in half the sampled tables.
-                let split = super::mirror_cost::splitting().then(std::time::Instant::now);
-                let part = |kind, from: Option<std::time::Instant>| from.map(|from| {
-                    let now = std::time::Instant::now();
-                    super::mirror_cost::piece(kind, from, now, 0, 0);
-                    now
-                });
                 self.forget_released();
                 let (buf, ptr, sig) = self.resolve_pool_followed(addr, u64::from(size)).ok().flatten()?;
-                let split = part(super::mirror_cost::Kind::QuickResolve, split);
                 // The stamp is replaced below: nothing between here and there can fail.
                 Self::forget_views(heap, index);
                 tables(words);
@@ -2968,9 +2822,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Some(sig) => drop(heap.title_views.borrow_mut().insert(index, (addr, u64::from(size), Some(sig)))),
                     None => drop(heap.title_views.borrow_mut().remove(&index)),
                 }
-                let split = part(super::mirror_cost::Kind::QuickNotes, split);
                 self.backend.write_buffer(&heap.heap, index, &buf, ptr, size);
-                let split = part(super::mirror_cost::Kind::QuickWrite, split);
                 heap.typed_pending.borrow_mut().set(index, false, false);
                 heap.shows(index, None);
                 heap.mark_mirrored(index, MirrorStamp {
@@ -2981,9 +2833,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     epoch: Cell::new(epoch),
                 });
                 self.count_quick(record, None, constant);
-                if part(super::mirror_cost::Kind::QuickStamp, split).is_some() {
-                    super::mirror_cost::quick_names(key.is_some());
-                }
                 Some(Ok(true))
             }
         }
@@ -3016,47 +2865,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// Both callers have already checked the slot's stamp; table scans also supply its bytes.
     fn mirror_record(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], memory: u64, epoch: u64) -> Result<bool, String> {
-        let result = self.mirror_record_from(heap, index, record, memory, epoch, true);
-        // `BAREMETAL_TRACE_MIRROR_KEEP_CHECK` (#537): a snapshot kept across a pool-table change
-        // was replayed: the record is decoded into the same entry, and the two must agree.
-        if super::mirror_cost::checking_kept()
-            && let Some(snapshot) = super::mirror_cost::take_kept_replay()
-        {
-            let replayed = (self.entry_state(heap, index), result.clone());
-            let result = self.mirror_record_from(heap, index, record, memory, epoch, false);
-            let decoded = (self.entry_state(heap, index), result.clone());
-            let same = replayed == decoded;
-            let (checked, differed) = super::mirror_cost::kept_checked(snapshot, same);
-            if !same && (differed <= 32 || differed.is_power_of_two()) {
-                tracing::warn!(snapshot, index, ?record, checked, differed, ?replayed, ?decoded, "a kept snapshot replayed differs from a decode of its record (BAREMETAL_TRACE_MIRROR_KEEP_CHECK)");
-            }
-            return result;
-        }
-        result
-    }
-
-    /// What a mirror left of entry `index`, for the kept-snapshot check: the words the GPU reads
-    /// and the host's notes of the entry.
-    fn entry_state(&self, heap: &NativeHeap<B>, index: usize) -> EntryState {
-        let pending = heap.typed_pending.borrow();
-        EntryState {
-            words: B::descriptor_words(&self.backend.capture_descriptor(&heap.heap, index)),
-            stamp: heap.mirrored.borrow().get(&index).cloned(),
-            title: heap.title_views.borrow().get(&index).copied(),
-            span: heap.spanned.borrow().get(&index).copied(),
-            typed: (pending.contains(index), pending.is_explicit(index)),
-            shown: heap.shown(index),
-            twins: (heap.twin_uavs.borrow().get(&index).copied(), heap.twin_srvs.borrow().get(&index).copied(), heap.depth_srvs.borrow().get(&index).copied()),
-        }
-    }
-
-    /// [`Self::mirror_record`]; `cached`: whether a snapshot of the record may be replayed.
-    fn mirror_record_from(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], memory: u64, epoch: u64, cached: bool) -> Result<bool, String> {
         Self::forget_entry(heap, index);
-        let miss = if !cached { mirror_cache::Miss::Cold } else {
-            match self.cached_mirror(heap, index, record, memory, epoch) {
-                Ok(()) => return Ok(true), Err(reason) => reason,
-            }
+        let miss = match self.cached_mirror(heap, index, record, memory, epoch) {
+            Ok(()) => return Ok(true), Err(reason) => reason,
         };
         let (view, nothing) = match crate::descriptor::view_records().get(record) {
             Ok(view) => (Some(view.clone()), Nothing::Unknown),
@@ -3475,15 +3286,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         let _remirror = Timer::counted(Metric::Remirror, Metric::Remirrors);
         let pool_gen = self.memory.generation();
-        super::mirror_cost::generation(pool_gen);
         // `BAREMETAL_TRACE_DESCRIPTORS`: each entry mirrored again counted by why (#15).
         let trace = super::descriptor_trace::on();
         let program = binding.map_or("no binding", |b| &*b.name);
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
-            // `BAREMETAL_TRACE_MIRROR_COST` (#537): this check timed, one in sixteen.
-            let timed = super::mirror_cost::table();
-            let (timed_inside, timed_nested) = (std::cell::Cell::new(0u64), std::cell::Cell::new(0u64));
             let mut checked = 0;
             let mut causes = super::descriptor_trace::Causes::default();
             let step = Self::step(h.kind) as usize;
@@ -3502,14 +3309,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 super::descriptor_trace::needed(h.start, (*at, needed_end));
             }
             let mut past = Vec::new();
-            // The trace (#537): what is known of the stages that read this table, and where the
-            // entries their metadata places end; the attempts past that are counted below.
-            let staged = trace.then(|| {
-                let stages = super::descriptor_trace::stages(h.kind == HeapKind::Resource, binding);
-                let placed = binding.map_or(0, |b| super::descriptor_trace::placed_reach(b, slot));
-                (stages, at.saturating_add(placed))
-            });
-            let mut past_placed = 0u64;
             if heap_set_trace().is_some() {
                 let frame = (crate::frame::current() as u32).saturating_add(1);
                 let mut used = h.used.borrow_mut();
@@ -3529,9 +3328,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     frame_time::count(Metric::TableEntriesSkipped, end.saturating_sub(*at) as u64);
                 }
                 super::descriptor_trace::clean(h.start, slot, (*at, end));
-                if let Some(start) = timed {
-                    super::mirror_cost::piece(super::mirror_cost::Kind::Clean, start, std::time::Instant::now(), 0, 0);
-                }
                 continue;
             }
             #[cfg(target_os = "macos")]
@@ -3572,25 +3368,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if past_from.is_some_and(|from| index >= from) {
                         past.push(index);
                     }
-                    past_placed += u64::from(staged.is_some_and(|(_, from)| index >= from));
                 }
                 if super::silent::on() {
                     super::silent::used("table-view", program, slot as u32);
                 }
-                // What the cache holds of a general mirror's record, asked before it runs and
-                // outside its time.
-                let before = timed.map(|_| std::time::Instant::now());
-                let why = (before.is_some() && matches!(kind, Quick::General) && self.cache_mirrors)
-                    .then(|| self.cache_why(h, record, pool_gen, res_gen));
-                let began = timed.map(|_| {
-                    // A replay noted by an earlier mirror that was not timed (a device write's).
-                    super::mirror_cost::take_replayed();
-                    std::time::Instant::now()
-                });
                 let quick_done = self.mirror_quick(h, index, record, kind, pool_gen, res_gen);
                 #[cfg(target_os = "macos")]
                 if quick_done.is_some() && self.trace_mirrors { frame_time::count(Metric::Mirrors, 1); }
-                let quick_taken = quick_done.is_some();
                 // shortcut: views of resources the host has not realized yet are not made here
                 // (`glue::mirror` does that for device writes); such an entry stays as it was.
                 let result = if let Some(done) = quick_done {
@@ -3602,22 +3386,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 } else {
                     self.mirror(handle)
                 };
-                if let (Some(before), Some(began)) = (before, began) {
-                    let ended = std::time::Instant::now();
-                    let (cost, replayed_from) = self.cost_kind(record, kind, quick_taken, &result);
-                    // A quick buffer mirror timed in parts holds their clock reads: counted apart.
-                    let cost = if cost == super::mirror_cost::Kind::QuickBuffer && super::mirror_cost::splitting() {
-                        super::mirror_cost::Kind::QuickBufferSplit
-                    } else {
-                        cost
-                    };
-                    super::mirror_cost::piece(cost, began, ended, 0, 0);
-                    if let Some(why) = why {
-                        super::mirror_cost::general(cost, why, matches!(result, Ok(false)), replayed_from);
-                    }
-                    timed_inside.set(timed_inside.get() + before.elapsed().as_nanos() as u64);
-                    timed_nested.set(timed_nested.get() + 1);
-                }
                 match result {
                     Ok(true) => {
                         if trace { causes.made += 1; }
@@ -3657,8 +3425,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let mut quick = self.quick.take();
                 quick.clear();
                 let classified = self.resources_epoch.get();
-                let compare_began = timed.map(|_| std::time::Instant::now());
-                let (mut classify_inside, mut classify_nested) = (0u64, 0u64);
                 {
                     let mirrored = h.mirrored.borrow();
                     let pending = h.pending_mirror.borrow();
@@ -3674,26 +3440,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         if current || pending.get(&index) == Some(&(record, pool_gen, classified)) {
                             continue;
                         }
-                        let began = timed.map(|_| std::time::Instant::now());
                         let views = views.get_or_insert_with(crate::descriptor::view_records);
-                        let class = Self::classify(views.get(record), &resources);
-                        quick.push((index, record, class));
-                        if let Some(began) = began {
-                            let kind = if matches!(class, Quick::Buffer { key: Some(_), .. }) {
-                                super::mirror_cost::Kind::ClassifyObject
-                            } else {
-                                super::mirror_cost::Kind::Classify
-                            };
-                            super::mirror_cost::piece(kind, began, std::time::Instant::now(), 0, 0);
-                            classify_inside += began.elapsed().as_nanos() as u64;
-                            classify_nested += 1;
-                        }
+                        quick.push((index, record, Self::classify(views.get(record), &resources)));
                     }
-                }
-                if let Some(began) = compare_began {
-                    super::mirror_cost::compared(began, std::time::Instant::now(), classify_inside, classify_nested, (end - *at) as u64);
-                    timed_inside.set(timed_inside.get() + began.elapsed().as_nanos() as u64);
-                    timed_nested.set(timed_nested.get() + 1);
                 }
                 exact_from = end;
                 for &(index, record, kind) in &quick {
@@ -3726,40 +3475,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if complete && whole && dependencies == (table_clean::Dependencies {
                 memory: self.memory.generation(), resources: self.resources_epoch.get(), spans: self.spans_made.get(),
             }) { self.clean_tables.mark(table, dependencies); }
-            if let Some(start) = timed {
-                super::mirror_cost::piece(super::mirror_cost::Kind::Table, start, std::time::Instant::now(), timed_inside.get(), timed_nested.get());
-            }
             causes.reads_failed = reads_failed;
             super::descriptor_trace::record(h.start, slot, (*at, end), checked, &causes);
-            if let Some((stages, _)) = staged {
-                super::descriptor_trace::by_stages(stages, checked, causes.total(), past_placed);
-            }
             if let Some(from) = past_from {
                 super::descriptor_trace::past_bound(h.start, (end - from) as u64, &past);
             }
         }
-    }
-
-    /// What a timed mirror was, for `BAREMETAL_TRACE_MIRROR_COST`: asked after it ran, outside
-    /// its time. `quick`: what the check classified it as; `quick_taken`: the quick path did it.
-    fn cost_kind(&self, record: [u8; 12], quick: Quick, quick_taken: bool, result: &Result<bool, String>) -> (super::mirror_cost::Kind, Option<usize>) {
-        use super::mirror_cost::Kind;
-        let replayed = super::mirror_cost::take_replayed();
-        if result.is_err() { return (Kind::Failed, None); }
-        if quick_taken {
-            return (if matches!(quick, Quick::Buffer { .. }) { Kind::QuickBuffer } else { Kind::QuickNothing }, None);
-        }
-        if replayed.is_some() { return (Kind::Replay, replayed); }
-        let Some(view) = crate::descriptor::view_record(record) else { return (Kind::Other, None) };
-        let resources = self.resources.borrow();
-        let kind = match decode(&view, &resources) {
-            Some(Decoded::Buffer { addr: 0, .. }) => Kind::Null,
-            Some(Decoded::Buffer { .. }) if typed_buffer(&view, &resources).is_some() => Kind::Typed,
-            Some(Decoded::Buffer { .. }) => Kind::Buffer,
-            Some(Decoded::Image { .. }) => Kind::Image,
-            _ => Kind::Other,
-        };
-        (kind, None)
     }
 
     /// Why `remirror_tables` mirrors entry `index` of `h` again (`BAREMETAL_TRACE_DESCRIPTORS`,
@@ -4035,7 +3756,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// The page table of the pool-offset contract for `heap` and the pool table as it is now:
     /// rebuilt, into a buffer of its own, when a pool or a mapping changed since it was made.
-    pub(super) fn memory_table(&self, heap: &NativeHeap<B>) -> Result<Rc<Pages<B>>, String> {
+    fn memory_table(&self, heap: &NativeHeap<B>) -> Result<Rc<Pages<B>>, String> {
         if !addr::fits(heap.count) {
             return Err(format!(
                 "a resource heap of {} entries has no room for title memory views",
@@ -4090,7 +3811,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// Writes the view pairs the table names into `heap`'s reserved entries (those it lacks).
-    pub(super) fn write_pairs(&self, heap: &NativeHeap<B>) -> Result<(), String> {
+    fn write_pairs(&self, heap: &NativeHeap<B>) -> Result<(), String> {
         let null = self.null_view()?;
         let c = self.contract.borrow();
         let (epoch, have) = heap.pairs.get();
@@ -5191,20 +4912,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
         &self,
         queue: &B::Queue,
         lists: &[&NativeList<B>],
-        waits: &[(&Rc<B::Fence>, u64)],
+        waits: &[(&B::Fence, u64)],
         signals: &[(&B::Fence, u64)],
     ) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         let _execute = Timer::counted(Metric::Execute, Metric::Executes);
         let _counted = super::descriptor_trace::Submission;
         self.submissions.set(self.submissions.get() + 1);
-        self.pay_held_fills();
         self.refresh_spans();
         self.flush_twin_remirror();
         #[cfg(target_os = "macos")]
         let released = Timer::new(Metric::Released);
         // Pools released since the last look are held from here (`forget_released`).
         self.forget_released();
+        self.let_go_of_pools();
         self.refresh_pending_own();
         #[cfg(target_os = "macos")]
         drop(released);
@@ -5218,11 +4939,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.follow_title_pages();
         #[cfg(target_os = "macos")]
         drop(follow);
-        #[cfg(target_os = "macos")]
-        let released = Timer::new(Metric::Released);
-        self.let_go_of_pools();
-        #[cfg(target_os = "macos")]
-        drop(released);
         let _tables = self.clean_tables.begin(self.table_clean);
         self.prep_scope.set(self.prep_scope.get() + 1);
         // A draw or dispatch that reads a root parameter the title never set is dropped by itself:
@@ -5751,11 +5467,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         let _backend = Timer::new(Metric::Backend);
         let t_encode = t0.map(|_| std::time::Instant::now());
-        let gpu_waits: Vec<(&B::Fence, u64)> = waits.iter().map(|(f, v)| (&***f, *v)).collect();
         let submitted = self.backend.submit_passes(
             queue,
             &PassSubmission {
-                waits: &gpu_waits,
+                waits,
                 passes: &passes,
                 signals,
             },
@@ -5778,74 +5493,32 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // ran, and a GPU fill that did run would then overwrite a newer value the title wrote.
         //
         // A submission that never committed lost every pass, and no GPU work of its is in
-        // flight: its fills are paid on the CPU. They still come after the fence values the
-        // submission waited for (#484): while one is not reached, the fills are held and paid by
-        // [`Self::pay_held_fills`] once it is. A later lost submission behind held fills is held
-        // too, so the fills keep their order. Pass `n` is group `n` below.
+        // flight: its fills are paid here on the CPU. Pass `n` is group `n` below.
         if let Err(f) = &submitted
             && !f.committed
         {
-            let mut fills = Vec::new();
+            let mut paid = 0usize;
             for group in &groups {
                 let Group::Blit(a, b) = group else { continue };
-                for cmd in &cmds[*a..*b] {
-                    if let Cmd::Fill { dst, len, value } = cmd {
-                        fills.push((*dst, *len, *value));
+                for k in *a..*b {
+                    if let Cmd::Fill { len, value, .. } = cmds[k] {
+                        let (_, ptr) = &preps[k].blit[0];
+                        // SAFETY: the range lies inside a mapped pool's title memory: it resolved.
+                        unsafe { std::ptr::write_bytes(*ptr as *mut u8, *value, *len) };
+                        paid += 1;
                     }
                 }
             }
-            if !fills.is_empty() {
-                let paid = fills.len();
-                self.held_fills.borrow_mut().push_back(HeldFills {
-                    waits: waits.iter().map(|(f, v)| (Rc::clone(f), *v)).collect(),
-                    fills,
-                });
-                let (_, left) = self.pay_held_fills();
+            if paid > 0 {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| {
                     tracing::warn!("native host pays a lost submission's value writes on the CPU (first time; each after at debug level)");
                 });
-                if left == 0 {
-                    tracing::debug!("native host paid {paid} value writes of a submission that never committed on the CPU: {f}");
-                } else {
-                    tracing::debug!(
-                        "native host holds {paid} value writes of a submission that never committed until its waits are reached ({left} submissions held): {f}"
-                    );
-                }
+                tracing::debug!("native host paid {paid} value writes of a submission that never committed on the CPU: {f}");
             }
         }
         submitted.map_err(|e| e.to_string())
-    }
-
-    /// Pays the held fills of submissions that never committed ([`Self::execute`]) whose waits
-    /// are now reached, oldest first, and stops at the first whose waits are not. Returns how
-    /// many submissions' fills it paid and how many are still held.
-    pub fn pay_held_fills(&self) -> (usize, usize) {
-        let mut held = self.held_fills.borrow_mut();
-        let mut paid = 0;
-        while let Some(front) = held.front() {
-            if !front.waits.iter().all(|(f, v)| self.backend.completed(f) >= *v) {
-                break;
-            }
-            let front = held.pop_front().expect("front exists");
-            for &(dst, len, value) in &front.fills {
-                match self.resolve_or_alias(dst, len as u64) {
-                    // SAFETY: the range lies inside title memory mapped now: it resolved.
-                    Ok((_buffer, ptr)) => unsafe { std::ptr::write_bytes(ptr as *mut u8, value, len) },
-                    Err(e) => tracing::warn!("a held value write at {dst:#x} was dropped: {e}"),
-                }
-            }
-            paid += 1;
-        }
-        if paid > 0 {
-            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-        }
-        (paid, held.len())
-    }
-
-    /// Whether fills of a submission that never committed wait for a fence value.
-    pub fn holds_fills(&self) -> bool {
-        !self.held_fills.borrow().is_empty()
     }
 }
 
@@ -6130,30 +5803,6 @@ mod tests {
         h.memory().mapped(0x7002_0000, 0x1_0000, &pool, 0x4000);
         assert_eq!(h.root_view(&heap, 0x7002_0040), (addr::pair_index(8, 1), 0x4040));
         assert_eq!(h.root_view(&heap, 0x7001_5000), (addr::pair_index(8, 0), 0));
-        assert!(h.maps.borrow().is_none());
-    }
-
-    #[test]
-    fn a_pool_view_resolves_without_rebuilding_the_mapping_list() {
-        use super::super::memory::{PoolInfo, PoolObserver};
-        let h = NativeHost::new(super::super::vertex_tests::Capture::default());
-        let mem = vec![0u8; 0x2_0000].into_boxed_slice();
-        let base = mem.as_ptr() as usize;
-        let pool = PoolInfo { id: 1, base, len: mem.len(), memory_entry: None };
-        h.memory().mapped(0x7000_0000, 0x1_0000, &pool, 0x2000);
-
-        let (_, ptr, _) = h.resolve_pool_followed(0x7000_0180, 16).unwrap().expect("mapped");
-        assert_eq!(ptr as usize, base + 0x2180);
-        assert!(h.maps.borrow().is_none(), "a resolve should not snapshot all mappings");
-
-        // Streaming maps another range and changes the generation: the next resolve finds it,
-        // still without a snapshot, and an address in neither range resolves to nothing.
-        h.memory().mapped(0x7002_0000, 0x1_0000, &pool, 0x1_0000);
-        let (_, ptr, _) = h.resolve_pool_followed(0x7002_0040, 16).unwrap().expect("mapped");
-        assert_eq!(ptr as usize, base + 0x1_0040);
-        assert!(h.resolve_pool_followed(0x7001_5000, 16).unwrap().is_none());
-        // A view running past its mapping goes to the multi-mapping resolver.
-        assert!(h.resolve_pool_followed(0x7000_fff8, 16).unwrap().is_none());
         assert!(h.maps.borrow().is_none());
     }
 }

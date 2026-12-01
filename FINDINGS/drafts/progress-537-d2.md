@@ -1,7 +1,0 @@
-537 progress, before numbers on main 9cdc28df (base M5 Air 24 GB, prologue cell, standing still, Series S, 1280x720, 3-minute windows, medians a frame).
-Untraced (D1, main 1d71c093, unlit): frame 229 ms, GPU 102 ms, 82.5k entries mirrored, remirror 47.8 ms, mirror 27.9 ms, 9.4k tables scanned.
-With BAREMETAL_TRACE_DESCRIPTORS=1 (D2): 170k entries checked, 79.2k mirrored again: bytes 90.2%, mapping 8.4%, retry 1.3%. 79.6% made, 20.4% put off (16.2k a frame), 0 failed. Same picture as the steady-world run on the issue.
-New in the trace (my first commit, counters only): the checked tables by what is known of their shaders. 84.8% of the mirrors are under shaders that compute an index, 14.6% under shaders that read descriptors as data, known stages are 2 tables of 9.5k a frame. Only 26% of the attempts lie past the entries the metadata places. So "mirror only what the shaders read" is worth a quarter at most and cannot be proven with today's metadata; the rest is fresh records the frame needs, plus the 16k put-offs, which I am reading next.
-Split with buddybot89 agreed on the issue: they keep the resolve path (PR 613), I keep the rest.
-Side note: on main, BAREMETAL_AMBIENT=1 with BAREMETAL_CONSOLE_PIPELINES=0 lights nothing (as reported on 598): D1's interior was black. Explicit selectors for the three passes this setup binds bring it back (BAREMETAL_AMBIENT_PASS=34fb51b8a0312e82:r1.22, BAREMETAL_AMBIENT_REFLECT_PASS=6fad2980c2774c90:r1.5, BAREMETAL_AMBIENT_SKY_PASS=a7cfe758751c20aa): three passes encoded, interior lit in D2.
-Draft PR link to follow.

@@ -21,7 +21,6 @@ const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
     ".gitattributes",
     ".editorconfig",
-    "CODEOWNERS",
     ".baremetal-root",
     "pre-commit",
     "LICENSE",

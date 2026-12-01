@@ -16,7 +16,6 @@ anyhow.workspace = true
 workspace = true
 
 [dev-dependencies]
-baremetal-core.workspace = true
 baremetal-hle.workspace = true
 baremetal-loader.workspace = true
 baremetal-platform.workspace = true

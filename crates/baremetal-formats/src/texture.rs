@@ -124,20 +124,13 @@ impl PipeConfig {
         })
     }
 
-    /// Series X has 32 pipes and eight packers.
-    pub const SERIES_X: Self = Self {
-        pipes_log2: 5,
-        packers_log2: 3,
-    };
-
-    /// Series S has eight pipes and four packers.
-    pub const SERIES_S: Self = Self {
+    /// shortcut: assumed, not read from a console: eight pipes on four packers (the Series X: two
+    /// shader engines of two arrays). The Series S has fewer. Set the real value with
+    /// [`Layout::new_for`] when a captured texture says otherwise.
+    pub const DEFAULT: PipeConfig = PipeConfig {
         pipes_log2: 3,
         packers_log2: 2,
     };
-
-    /// The historical default for callers without a console profile.
-    pub const DEFAULT: Self = Self::SERIES_S;
 }
 
 impl Default for PipeConfig {
@@ -705,7 +698,7 @@ impl Layout {
     ///
     /// shortcut: no addressing for MSAA; render targets and depth are what the host renders, add it
     /// when a title copies into or out of one. The XOR modes depend on the GPU's pipe configuration
-    /// ([`PipeConfig`]) and on the surface's pipe-bank XOR
+    /// ([`PipeConfig`], assumed) and on the surface's pipe-bank XOR
     /// ([`Layout::with_pipe_bank_xor`], 0 unless set).
     pub fn addressable(&self) -> bool {
         self.desc.swizzle == Swizzle::LINEAR || !self.pattern[0].is_empty() || self.xor.is_some()
@@ -1130,11 +1123,6 @@ pub struct Texture {
 
 impl Texture {
     pub fn new(desc: &TextureDesc) -> Result<Texture, Error> {
-        Self::new_for(desc, PipeConfig::DEFAULT)
-    }
-
-    /// A texture layout for the selected GPU, including all of its planes.
-    pub fn new_for(desc: &TextureDesc, config: PipeConfig) -> Result<Texture, Error> {
         let f = format(desc.format).ok_or(Error::Invalid)?;
         let depth3d = if desc.dimension == Dimension::Tex3d {
             desc.depth_or_array
@@ -1166,10 +1154,10 @@ impl Texture {
         let mut planes = vec![Plane {
             offset: 0,
             stencil: false,
-            layout: Layout::new_for(&plane(f.bytes), config)?,
+            layout: Layout::new(&plane(f.bytes))?,
         }];
         if f.stencil {
-            let layout = Layout::new_for(&plane(1), config)?;
+            let layout = Layout::new(&plane(1))?;
             let offset = planes[0].layout.size.next_multiple_of(layout.alignment);
             planes.push(Plane {
                 offset,

@@ -57,7 +57,7 @@ mod imp {
     use super::*;
 
     fn dir() -> Result<PathBuf> {
-        baremetal_core::switches::LIFT_DIR.var_os()
+        std::env::var_os("BAREMETAL_LIFT_DIR")
             .map(PathBuf::from)
             .context("BAREMETAL_LIFT_DIR names the folder of the recompiled title (see docs/recompiler.md)")
     }

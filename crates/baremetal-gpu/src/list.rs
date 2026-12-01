@@ -2695,7 +2695,10 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn native_dsv_clear_rejects_rectangles_and_unrepresented_views() {
-        if baremetal_metal::msc::converter_for_test().is_none() {
+        if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
+            && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none()
+        {
+            eprintln!("skipped: Metal Shader Converter not installed");
             return;
         }
         use crate::resource::{HeapProperties, ResourceDesc, create_committed};

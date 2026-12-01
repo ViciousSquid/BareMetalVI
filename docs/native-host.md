@@ -1,57 +1,12 @@
-> Frozen: no new entries. Investigation notes go in the issue; reference text goes to topic docs. Code comments still cite these files, so nothing is removed. Files of the old Windows host cited below are at the tag `last-windows-host`.
-
 # Native macOS host
 
-This is the design and status of the host that runs baremetal on macOS with no Wine: a macOS process that maps the title's x86-64 PE image itself, binds its imports to `baremetal-hle`, and runs it. Today the title's code runs as x86-64 under Rosetta in an x86-64 macOS process. The ARM64 static recompiler plugs into the same host interfaces from an arm64 process, and the Metal backend runs behind `baremetal-gpu`.
+This is the design and status of the host that runs baremetal on macOS with no Wine: a macOS process that maps the title's x86-64 PE image itself, binds its imports to `baremetal-hle`, and runs it. Today the title's code runs as x86-64 under Rosetta in an x86-64 macOS process. The ARM64 static recompiler will plug into the same host interfaces from an arm64 process, and the Metal backend will take over from D3D12 behind `baremetal-gpu`.
+
+Wine-based work continues on the `test/run-C*` branches. This branch (`native/host-2`) only adds code beside it. On Windows and Wine the loader and runtime behave as before.
 
 See [switch documentation](switches/) for individual switch entries.
 
 ## macOS setup and launcher paths
-
-Open **baremetal → Settings…** (⌘,) from the macOS menu bar during a windowed
-run. Before starting a game, open the same panel with
-`tools/macos/run-native.sh --settings`. In **Icon**, import a local PNG or ICNS file,
-preview it, then click **Apply**. The launcher centers and clips the image to a
-rounded square with transparent padding for the Dock and Finder.
-**Restore Default** returns to the standard macOS application icon. The
-saved icon is stored in
-`~/Library/Application Support/BareMetalVI/AppIcon.icns` and is reapplied when
-the launcher prepares the signed app bundle. If the host has already been
-built, Apply also updates its Finder icon without starting the game. The
-pre-launch panel updates the standard Rosetta build, and each other build
-picks up the saved icon on its next launch. Scripted runs can set
-`BAREMETAL_APP_ICON` to an ICNS path, or to an empty value to use the default
-for that run.
-
-The game window shows shader preparation progress when available and
-**Starting game…** until the **Account Picker / Player** screen is presented.
-For Series 1.0.2.1, the host checks whether the account-picker handler appears
-in the engagement event's listener list and then waits for a Metal drawable to
-reach the window. Other builds use their first presented drawable. Both
-windowed and headless launches press Enter (the pad's A) every two seconds from
-4 to 80 seconds after input starts, so the picker can accept a press after its
-transition. An explicit `BAREMETAL_KEYS` value takes precedence in either mode.
-
-**Launch** saves the game path, an Automatic, Series S, or Series X console
-profile, and the initial window mode. **Open game in** defaults to **Windowed**
-and can switch the next launch to native macOS **Full Screen**.
-Enable **Remember window size and position** to restore the last windowed
-geometry on the next launch.
-Run `tools/macos/run-native.sh` without a
-game argument to use the saved path. An explicit valid path is remembered,
-and `--console` overrides the profile for that launch. **Diagnostics** opens
-the latest local session log or copies the build, console profile, and exit
-status for an issue. **Controller** shows the active extended gamepad and
-its live buttons, stick positions, and triggers. The key mapping underneath
-lists the keyboard equivalents and highlights them as gamepad inputs arrive.
-
-**Version** shows copyable version and revision details. **Credits** links to
-the project contributors and license. **HUD** shows or hides the performance
-overlay during play and saves the preference for future runs. **Minimal HUD**
-shows only the FPS, CPU, and memory values on a transparent background.
-**Position** selects one of the four corners and updates the HUD during play. The
-overlay defaults to off. `BAREMETAL_STATS_HUD` can set the initial state for a
-single launch.
 
 `native-setup.sh` and `run-native.sh` use Cargo's resolved `target_directory`
 from `cargo metadata --format-version 1 --no-deps --offline`. This honors
@@ -73,10 +28,6 @@ neither.
 Game-free regressions use real Cargo resolution and fixture executables under
 stock macOS Bash 3.2: `/bin/bash tools/macos/tests/target-directory.sh`.
 Setup prerequisites and its build are stubbed; no game or SDK files are needed.
-
-For macOS GPU tests, set `BAREMETAL_REQUIRE_GPU=1` to fail a test that would otherwise
-skip because its Metal device or Metal Shader Converter is unavailable. An unset, empty or
-`0` value allows the skip. Tests that use only a Metal device can run without the converter.
 
 ## Status
 
@@ -279,12 +230,6 @@ The recompiler produces arm64 code for the title's functions and runs it in an a
 5. **Threads.** Title threads start through `spawn_title_thread`, which the recompiler replaces with a version that allocates the thread's context, sets the stack, and enters recompiled code at the start routine's address.
 6. **Exceptions.** A fault in recompiled code arrives as `SIGSEGV` or `SIGBUS` with a host PC. The recompiler gives the host a side table from host PC ranges to guest RIP and a way to rebuild the guest register file (as `Mach` thread state or from the saved context), so the host can run the vectored-handler chain with a Windows `CONTEXT` and `EXCEPTION_RECORD`, and either resume (`EXCEPTION_CONTINUE_EXECUTION`: re-enter at the recompiled block for the faulting guest instruction) or unwind. C++ and SEH unwinding use `.pdata` and `UNWIND_INFO` over the guest context (the walker in `crash.rs` is portable and moves into `native`), and handler and `__finally` addresses are guest addresses of recompiled functions. `RaiseException` and the HLE's own failures enter the same dispatcher.
 7. **Self-modifying and patched code.** `masked.rs` patches (stores Rosetta cannot resume) are unneeded under the recompiler, which lowers them itself.
-
-On arm64, the loader keeps each thread's 16 MiB lifted guest stack with its thread
-environment block (TEB). Thread teardown releases the original allocation after
-removing the TEB from the live-thread list. The 64 MiB minimum for the separate
-host stack accommodates nested lifted calls. Under Rosetta the TEB points to the
-pthread stack.
 
 ## Exceptions, threads and files on macOS (`native::seh`, `host_posix`)
 
@@ -640,7 +585,6 @@ Off by default, environment variables of the host process. The native host's swi
 - `BAREMETAL_BUFFER_FAST=0`, `BAREMETAL_TABLE_CLEAN=0`, `BAREMETAL_MIRROR_BATCH=0`, `BAREMETAL_LIST_LOCAL=0`, `BAREMETAL_LIST_BINDS_LOCAL=0`, `BAREMETAL_SYNC_PROBES_OFFLOCK=0`, `BAREMETAL_TIMER_IDLE=0`: disable the second host-lock pass's buffer path, clean-table checks, copy batching, local list locking, list-local heap/table/reset/pipeline binds, unlocked texture probes, and idle timer check (`BAREMETAL_MIRROR_CACHE_LIMIT=N` bounds snapshots, default 8,192; read once, no logging; [Host-lock second pass](host-lock-second-pass.md)).
 - `BAREMETAL_FOLLOW_POOL_VIEWS=0`: heap buffer views one pool run holds are not followed when the title maps other pool pages under them (the state before upstream's #513; entries in bound tables are still mirrored again through their pool-generation stamp). For A/B runs of the cost of the follow pass. Read at initialization, no logging.
 - `BAREMETAL_DENSE_ENTRIES=0`, `BAREMETAL_RECORD_LOADS=0`: disable the third host-lock pass (dense per-entry heap state, quick buffer mirrors and the Metal ownership slab; plain loads of descriptor records). Read at initialization, no logging. [Host-lock third pass](host-lock-third-pass.md) documents the invariants, the new frame-time counters (`miss_empty`, `miss_foreign`, `miss_dead_view`, `miss_unregistered`, `mirror_quick`, `record_loads`, `region_queries`, `hold_mirror`, `hold_fence`, `hold_resource`, `timer_pump`, `timer_fences`), the CPU benchmarks and the risks.
-- `BAREMETAL_MIRROR_CACHE_KEEP=1` (experimental, off by default, #537): a change of the pool table drops only the cached descriptor snapshots it can have touched, not all of them. Details: native-host-2.md, "The mirror path's cost and the mirror cache across pool-table changes".
 - `BAREMETAL_MIRROR_CACHE=0`: disable the native host's bounded descriptor-content cache for A/B runs. Restores decoding, resource/pool resolution and view lookup for each changed slot, including the original per-handle table-mirror path. The shared stamp storage and Metal residency optimization remain active. Default: cache enabled; this switch adds no logging. Compare identical world-frame windows with `BAREMETAL_TRACE_FRAME_TIME=1`.
 - `BAREMETAL_TRACE_PIPELINE_SKIPS=<first present>,<count>` (macOS, off by default): log `pipeline skips since previous present` once per present in the inclusive window (presents start at 1). For first-world comparisons, trace from before the expected world entry. Adjacent lines' `graphics_recorded_total` and `graphics_encoded_total` deltas locate the jump in graphics work in each run. Both totals include mesh records. For draw, mesh and compute separately, the fields count work dropped because shader translation was pending, Metal compilation was pending, or the pipeline was refused. A direct request adds one. Indirect work adds the requested maximum record count because the GPU has not evaluated its count buffer. The trace covers the locked path and published pipeline cache hits. It counts pipeline refusals and deferrals ahead of encoding. Target, binding, topology and debug-policy drops have their existing diagnostics. Counts near concurrent presents can move by one interval. Compare equivalent scene windows across runs, with the same cache state and pipeline settings.
 - `BAREMETAL_TRACE_FRAME_TIME=1`: on macOS, one warning starting `frame time:` at the end of every `glue::present`, with `key=value` fields since the previous present (the first interval starts at the switch's first check). Times are milliseconds with one decimal; counts are integers. `wall` is the interval length; `lock_held`, `lock_wait` (summed over all waiting threads), `lock_takes`, and `lock_max_hold` describe `TITLE`, with holds split into `hold_submit`, `hold_sync` (texture sync jobs/apply), `hold_timer`, `hold_list`, and `hold_other`. `submits`, `order_wait`, and `sync_prepare` describe submission ordering and texture preparation outside `TITLE`; `pump`/`pumps`, `execute`/`executes`, `prep`/`cmds` (all input commands, including drops), `mirror`/`mirrors`, `remirror`/`remirrors` (table checks, including their mirror calls), `refresh_spans`, `twin`, and `backend` locate host CPU work, with the rest of a submission (`NativeHost::execute`) under `released` (pools let go), `follow` (`follow_title_pages`), `build` (the kept commands grouped into passes) and, inside it, `resident` (`make_resident`). `mirror_same` counts already current mirrors; `mirror_cached` counts replayed content-cache snapshots (raw mirrors and lazy typed promotions); `stamp_revalidated` counts successful key-version checks after an unrelated resource change, shared by slots naming the same cached view. `mirror_buffer`, `mirror_typed`, `mirror_image`, `mirror_sampler`, and `mirror_null` count actual Metal heap entry writes by kind, including internal buffer tables and release clears; identical entries are excluded, a typed view that falls back to a raw buffer counts as a buffer, and zero-length buffers count as null. `view_made`/`view_cached` count creation/cache hits in `create_texture_view` and `texbuf_made`/`texbuf_cached` count texture-buffer views in `write_typed_buffer`; `entry_same` counts identical backend entries skipped. `set_commits`/`set_commit` count/time every heap residency-set commit, including creation, membership changes, the retirement limit and destruction (not the separate pool set); unchanged membership skips the commit. `set_adds`/`set_removes` count actual heap-set `addAllocation`/`removeAllocation` calls, including the heap buffer addition at creation but excluding destruction's `removeAllAllocations`. `safe_reads`/`safe_read` count/time table scans and device-mirror record reads, including per-record fallback reads. Table mirrors reuse the scanned bytes and completed stamp check; their `mirror` time covers entry preparation/replay. Direct device mirrors also include heap lookup and the record read. `device_mirrors`/`device_mirror` count/time `glue::mirror`, including its lock wait; `realize` times its `texture_placed`, `texture_created`, and `realize` calls inside the lock. `cbs` counts buffers committed by `submit_passes`, including split pieces; `passes_compute`, `passes_render`, `passes_blit`, and `passes_clear` count attempted passes by kind, with rectangular clears under clear and full attachment clears under render. `dispatches` and `draws` count Metal commands actually encoded, including indirect gate dispatches. `enc_compute`, `enc_render`, and `enc_blit` time pass encoding; rectangular clears, including their scratch render and copies, are charged to render. `enc_gate`/`gates` time/count the gates of `ExecuteIndirect` records inside those (a render pass's records are one dispatch). `commit` times command-buffer commit and `heap_sets` times `use_heap_cb`, including residency-set commits and attachment. `gpu`, `kernel`, `cbs_done`, `cb_latency`, and `cb_latency_max` cover buffers completed in the interval, with latency measured from commit to entry into the completion handler; `gpu_span` is latest GPU end minus earliest GPU start among valid completed-buffer timestamps, including gaps and overlaps, not a union or utilization. These buffer counters exclude the separate presentation buffer. `present` times the glue call, including its lock wait and any diagnostic delay; `drawable` times the worker's `nextDrawable`, which can finish in a later interval. `fence_wait`/`fence_waits` cover whole blocking fence-wait calls, including polls and sleeps; `fence_polls` counts explicit polls; `timer_ticks` counts timer refreshes. Timings are inclusive and overlap, so do not sum them to get `wall`; waits and holds crossing a present are charged when they finish, and relaxed atomic snapshot/reset boundaries are approximate across threads. The switch is read once; off, instrumentation does not read clocks, allocate, or update counters.
@@ -692,8 +636,7 @@ Off by default, environment variables of the host process. The native host's swi
 - `BAREMETAL_TRACE_PASSES_KEY=1` (with `BAREMETAL_TRACE_PASSES`): F9 in the game window opens the window instead of `<skip>`, and table entries note a mirror that is not current (`:mir=none`, `:mir=stale`). See docs/native-host-2.md, "Opening the pass trace on a key".
 - `BAREMETAL_DEBUG_PS=id`: every float export of every translated pixel program writes one colour, the low three bytes (red, green, blue) of the 32-bit FNV-1a hash of its console code (a container's `ACCC` code piece, as the `disasm` example takes it; alpha 1), so a target dump (`BAREMETAL_TRACE_PASSES`, `BAREMETAL_DUMP_TARGETS`) says which pixel program drew each pixel, and through the pass trace which draw and vertex program. Read a UNORM target (an sRGB one stores the encoded value). A translation switch (`BAREMETAL_DEBUG_PS` is in the cache key). Made for the world's G-buffer shards ("World geometry drawn as shards (open)"): the 40 pixel programs of the traced G-buffer draws have 40 different colours.
 - `BAREMETAL_TRACE_ROOT_SPAN[=<bytes>]`: root SRVs and UAVs whose title range stops being linear in its pool within `<bytes>` (default 1 MiB) of the root address (#15). A shader that does not read title memory reaches a root view through a view pair (`addr::root_view`): the pool from the mapping holding the address on, linearly, so past that mapping's end it reads and writes whatever the pool has next, not the title's next mapping. At each draw and dispatch a translated shader's root views are measured (`addr::linear_run`: following mappings that start where the last ended, in the same pool, at the next pool offset), and each one whose run is shorter is logged once per pipeline, root parameter and mapping (`a root view's range leaves its pool's linear run`, at most 2000): the pipeline's shader hashes, SRV or UAV, the dispatch's groups, the run, the first mapping, the mapping the title has where the run ends (`title_next`) and the title address of the pool bytes a pair view reaches there (`pool_next_is`). Root views of programs that read title memory (`through = "table"`) look each access up in the page table; they are logged too. Heap buffer views need no check: a range that is not linear in one pool wraps the title's own mapping instead (see "Heap buffer views not linear in one pool"). Off, the cost is one read of the switch per draw and dispatch. Run of 2026-11-26 (M5 Pro, Series S, crash at frame 2682): the 117 lines are all vertex shaders' root SRVs (root parameter 3, vertex fetch), and 30 of them do have a next title page elsewhere in pool 10 (pages mapped in descending pool order); no dispatch and no root UAV has a run under 1 MiB, so root views do not write the empty BVH nodes over other resources. Those vertex shaders read the wrong vertices past the first page, though: vertex and pixel programs now read root SRVs and UAVs through the page table (`root_memory` in `emit::lower`, with `zero_copy_memory`), one lookup per access, so they log as `through = "table"`; compute programs keep the views (no short run seen there). Tested by `a_vertex_root_view_follows_the_title_across_pages_apart_in_the_pool` (`addr_tests.rs`): a triangle whose first vertex ends one 64 KiB page and whose others start the next one, mapped elsewhere in the pool, was not drawn. Limit: the table has 64 KiB pages, so a page not wholly inside one mapping (mappings of 16 KiB) reads as zeros through it, where a view read it.
-- `BAREMETAL_TRACE_DESCRIPTORS=1`: the table entries the host mirrors again: records the title rewrote with plain stores, which no device call reports (#43), or stamps gone stale (#15). `NativeHost::remirror_tables` compares each bound table's records with those it last mirrored at every draw and dispatch; with the switch on, the frame log (`native draws so far`, every 64 frames) is followed by a `descriptor remirror` line with the records changed and checked since the previous one, per frame, per heap (by its first descriptor address, most changed first), and the most changed in one submission (`NativeHost::execute`), and the tables a submission checked again after checking them at an earlier draw, root slot 0 apart from the other slots, with how many of those had changed records (#15; read with the root signatures this switch also logs, `BAREMETAL_TRACE_ROOT_SIGNATURES`, for whether those ranges are static or volatile). "Changed" means mirrored again; the line says why (native-host-2.md, "Why table entries are mirrored again"). It counts only what that check sees: the first 16 entries of each bound table (more when the shader's metadata says so), at the draws that bind them; it does not say which code wrote the records. The line also splits the tables checked by what is known of the shader stages that read them (#537), `by shader stages (tables/entries checked/mirror attempts/attempts past the placed entries)`: `known` (every read is at an entry the shaders' metadata places), `computed index` (a stage reads the heap or a table at an index it computes), `as data` (a stage reads descriptors as data), `split mesh`, `no binding` (no shader metadata) and `sampler` (a sampler heap's table), the first that holds. The last figure counts the attempts past the entries the metadata places (all of them without a binding): what a check of each table only that far could leave out at most, since another table may still need them, and only for `known` stages is that bound what the shaders read. Off, the cost is one read of the switch per table and per submission. `BAREMETAL_TRACE_DESCRIPTORS=sites` also finds which title instructions store the records, for the choice between patching those store sites and remirroring: at each `ExecuteCommandLists` the pages of every descriptor heap's records (the title's own view, not the GPU's) are made read-only (`baremetal_platform::watch`). The loader's signal handler hands every write fault to the watch first, whoever wrote: a fault in a watched page makes that page writable again and the store runs again. It counts as a site (the instruction as an image offset) only when the instruction lies in the title image and the address in a heap's records, so the device's own view calls and title stores that only share the page go on unseen. The handler takes no lock and allocates nothing: a fixed table of 4096 sites (overflow counted), and the watched ranges (64 at most) in two tables behind sequence counts, so that a store faulting while a submission replaces the ranges is still the watch's: the handler reads the table in use and the one before it, and pages are opened only once neither holds them. The one before is skipped while it is being written. The one in use is read again until it reads whole: a handler slowed down across two updates found both tables being written in turn, and took a store into a watched page for someone else's fault (#148). Opened pages become read-write, which descriptor records' pages always are (the device's view calls write them). The frame log then adds a `descriptor store sites` line: the distinct sites so far and the 64 with the most stores, most first. Limit: a page stays writable until the next submission, so what is counted is the first store into each page per submission, not every store; a site that only stores after another one opened the page is seen less often, or not at all. A kernel write into a watched page (a `read` into it) would fail with `EFAULT` instead of faulting. Off, the handler's cost is one relaxed load per fault.
-- `BAREMETAL_TRACE_MIRROR_COST=1`: times one descriptor table check in 16 from inside the process and logs what finding and each kind of mirror cost a frame, and why the general path's mirrors decode (#537). Details: native-host-2.md, "The mirror path's cost and the mirror cache across pool-table changes". Off, the cost is one read of the switch per table check.
+- `BAREMETAL_TRACE_DESCRIPTORS=1`: the table entries the host mirrors again: records the title rewrote with plain stores, which no device call reports (#43), or stamps gone stale (#15). `NativeHost::remirror_tables` compares each bound table's records with those it last mirrored at every draw and dispatch; with the switch on, the frame log (`native draws so far`, every 64 frames) is followed by a `descriptor remirror` line with the records changed and checked since the previous one, per frame, per heap (by its first descriptor address, most changed first), and the most changed in one submission (`NativeHost::execute`), and the tables a submission checked again after checking them at an earlier draw, root slot 0 apart from the other slots, with how many of those had changed records (#15; read with the root signatures this switch also logs, `BAREMETAL_TRACE_ROOT_SIGNATURES`, for whether those ranges are static or volatile). "Changed" means mirrored again; the line says why (native-host-2.md, "Why table entries are mirrored again"). It counts only what that check sees: the first 16 entries of each bound table (more when the shader's metadata says so), at the draws that bind them; it does not say which code wrote the records. Off, the cost is one read of the switch per table and per submission. `BAREMETAL_TRACE_DESCRIPTORS=sites` also finds which title instructions store the records, for the choice between patching those store sites and remirroring: at each `ExecuteCommandLists` the pages of every descriptor heap's records (the title's own view, not the GPU's) are made read-only (`baremetal_platform::watch`). The loader's signal handler hands every write fault to the watch first, whoever wrote: a fault in a watched page makes that page writable again and the store runs again. It counts as a site (the instruction as an image offset) only when the instruction lies in the title image and the address in a heap's records, so the device's own view calls and title stores that only share the page go on unseen. The handler takes no lock and allocates nothing: a fixed table of 4096 sites (overflow counted), and the watched ranges (64 at most) in two tables behind sequence counts, so that a store faulting while a submission replaces the ranges is still the watch's: the handler reads the table in use and the one before it, and pages are opened only once neither holds them. The one before is skipped while it is being written. The one in use is read again until it reads whole: a handler slowed down across two updates found both tables being written in turn, and took a store into a watched page for someone else's fault (#148). Opened pages become read-write, which descriptor records' pages always are (the device's view calls write them). The frame log then adds a `descriptor store sites` line: the distinct sites so far and the 64 with the most stores, most first. Limit: a page stays writable until the next submission, so what is counted is the first store into each page per submission, not every store; a site that only stores after another one opened the page is seen less often, or not at all. A kernel write into a watched page (a `read` into it) would fail with `EFAULT` instead of faulting. Off, the handler's cost is one relaxed load per fault.
 - `BAREMETAL_TRACE_ROOT_SIGNATURES=1` (also on with `BAREMETAL_TRACE_DESCRIPTORS`): each distinct root signature the title creates, once (`root_trace`, at `root::create`): `root signature: version 1.x flags .. | 0: table [SRV 4 at 0 space 0 offset 0 flags 0x0 (static); ...] | 1: CBV flags 0x2 | ...`, every parameter in root order with each table range's type, count, base register, space, offset and 1.1 flags, read as static or volatile descriptors (a 1.0 signature's are all volatile). The blob is read raw or as the `RTS0` part of a `DXBC` container; one not understood logs its size. For deciding which tables `remirror_tables` must check again within a submission (#15). Off, the cost is one read of the switch per root signature.
 - `BAREMETAL_WASAPI_WAV=<file>`: the audio device (`host_posix/wasapi.rs`) writes everything that reaches it as a float WAV - hearing exactly what the title's mixer produced, dry sound and (until #17 lands) silent reverb alike.
 - `BAREMETAL_SHADER_LOOP_LIMIT=<n>`: a translated loop stops after this many iterations per entry, and a lane that reaches the limit leaves the program as killed (a pixel discards; a genuine loop of more iterations is cut short too). The default is 2^14 (a lane doing 2^20 passes took 60 to 195 ms on an Apple M5 GPU, where 2^14 take 1 to 3 ms). A lower limit shows whether such a loop is what makes a frame slow, a higher one whether the limit cut a genuine loop short. The value is part of the translation, so the shader cache keys on it.
@@ -804,6 +747,9 @@ not a decoded console ordering rule. Alpha is assumed straight by default:
 `out.rgb = bottom.rgb * (1 - top.a) + top.rgb * top.a`, with `out.a = 1` regardless of
 the scene's alpha. Diagnostic overrides (unset by default):
 
+- `BAREMETAL_PRESENT_TOP=0` swaps the planes; other values retain plane 1 on top.
+- `BAREMETAL_PRESENT_PREMULTIPLIED=1` instead uses
+  `out.rgb = bottom.rgb * (1 - top.a) + top.rgb`, still with opaque output alpha.
 - `BAREMETAL_PRESENT_PLANE=<n>` disables compositing and shows just that plane, counted from
   zero, preserving its alpha as before. An out-of-range index keeps the old largest-plane
   fallback. A single plane is unchanged; other plane counts or unknown texture formats
@@ -891,7 +837,7 @@ Tools (all off by default): `BAREMETAL_TRACE_TARGETS=1` logs per present which t
 
 * The merged `lower.rs` splits a pixel input read two ways (perspective and flat) onto a fresh semantic index. That index was the "texcoord4" the vertex shader never wrote; declaring it as an undefined output made every such input read zero, which is why the content pixel shader (`rgb = colour * constant + constant` with the constant inputs flat) wrote (0,0,0,0). `HostShader::splits` now reports (original, new) indices and `Options::copy_params` makes the vertex shader write the new index with the original's values (`Guessed` passes them at the draw).
 * No Bink video before frame ~1000: the draws of frames 695 to 830 sample no texture that changes (the boot passes sample the 4K target, the content draws sample none), and the only compute is the LUT.
-* Debug switches added: `BAREMETAL_DEBUG_PS=white|alpha`, `BAREMETAL_DEBUG_NO_DEPTH`, `BAREMETAL_DEBUG_NO_DEPTH_ATTACH`, `BAREMETAL_DEBUG_VS_PARAM`. `MTL_DEBUG_LAYER=1` overflows the title threads' stacks (a Metal call on a title thread), so it cannot be used; command buffers that fail now log `metal: command buffer failed`.
+* Debug switches added: `BAREMETAL_DEBUG_PS=white|alpha`, `BAREMETAL_DEBUG_PS_INPUTS` (not wired after the merge), `BAREMETAL_DEBUG_NO_DEPTH`, `BAREMETAL_DEBUG_NO_DEPTH_ATTACH`, `BAREMETAL_DEBUG_VS_PARAM`. `MTL_DEBUG_LAYER=1` overflows the title threads' stacks (a Metal call on a title thread), so it cannot be used; command buffers that fail now log `metal: command buffer failed`.
 
 #### The logo, and why the content draws are invisible (constant buffer reads zero in their vertex shader)
 
@@ -1586,7 +1532,7 @@ when the same view is written back: 0.44-0.48 µs instead of 1.58-1.64 µs under
 (`typed_view_cost`, x86_64), about 7 ms of a world frame at that rate. The entry's words are the
 same either way. On dev the cache is main's, per wrapped buffer (`buffer.views`, `BUFFER_VIEWS`
 entries), so a buffer let go takes its textures with it and there is no
-switch for it. Heap residency is unchanged: an entry's last let-go still
+`BAREMETAL_TYPED_VIEW_CACHE` switch. Heap residency is unchanged: an entry's last let-go still
 removes its allocation from the heap's set. Tested in
 `gfx::typed_view_tests`; the cost in `typed_view_cost` (ignored, a benchmark).
 
@@ -1663,14 +1609,7 @@ ever being encoded (`next_piece` failed), their fills are attached to the last c
 failed or not (`Owed::attach_refund`, `Owed::pay_refund`). A submission that never committed lost
 every pass and has no GPU work in flight: the host pays all of its fills on the CPU, in order,
 with a release fence after them (`crates/baremetal-gpu/src/native/host.rs`), and warns the first
-time (`native host pays a lost submission's value writes on the CPU`). The fills still come after
-the fence values the submission waited for (#484): while one is not reached, the host holds them
-and pays them once it is (`NativeHost::pay_held_fills`, called by each submission and by
-`Title::pump`, so by the timer too). A later lost submission is held behind held fills, so the
-fills keep their queue order. A held fill resolves its title address again when it is paid, and
-one whose memory the title unmapped meanwhile is dropped with a warning. The title path passes
-no fence waits to `execute` today (fence waits stay on the CPU in the held FIFO), so this guards
-callers that do. What a waiting queue can
+time (`native host pays a lost submission's value writes on the CPU`). What a waiting queue can
 read early from a paid fill is nothing harmful: the fill is a plain store of the word range into
 coherent title memory plus a release fence, so a queue polling the barrier word reads the old
 value (keeps waiting) or the filled one; a partial multi-word fill just means it waits on the next
@@ -1680,9 +1619,6 @@ console has no refused submissions. Tests:
 `vertex_tests::a_submission_that_never_committed_pays_its_value_writes_on_the_cpu`,
 `vertex_tests::a_committed_failure_leaves_the_fills_to_the_backend`,
 `vertex_tests::an_uncommitted_failure_pays_every_fill_on_the_cpu`,
-`vertex_tests::an_uncommitted_failure_holds_its_fills_until_its_waits_are_reached`,
-`vertex_tests::a_later_uncommitted_failure_waits_behind_held_fills`,
-`vertex_tests::the_next_submission_pays_fills_whose_waits_are_reached`,
 `vertex_tests::a_submitted_piece_leaves_its_value_writes_to_the_gpu` and
 `owed_tests::fills_attached_after_a_piece_commit_are_paid_by_the_completion`.
 
@@ -2517,7 +2453,7 @@ the shader read zeros through it (the "a descriptor was not mirrored ... is not 
 lines, about 500 to 3,000 a run).
 
 The culling shaders of the world's G-buffer read their instances that way. With
-a local diagnostic on culler `ff826810673a0198`, its root constants
+`BAREMETAL_TRACE_DISPATCH_INPUTS` (a local diagnostic) on culler `ff826810673a0198`, its root constants
 `[32, 17]` name heap entry 17, a buffer of 182,452,224 bytes (174 MB) the title had filled (a third
 of its first 64 KiB non-zero). The host nulled it, so the culler read all-zero instances. Heap entry
 9936 (52 MB) was nulled too.
@@ -2540,11 +2476,6 @@ stays the null view`, first 64). Test: `tests::a_buffer_view_across_title_pages_
 Two title pages, mapped for real at a title address from pool pages 2 then 1, hold 64 words across
 the page boundary. A compute shader reads them through a heap view: it now gets them, and was
 refused the view before.
-
-When the GPU observer holds a released pool, XMem places its mapping in the held-pool table
-before notifying the observer (#528). If the GPU has already finished with the pool, its
-acknowledgement can remove the mapping as soon as the notification arrives. Recording the hold
-after notification could leave an acknowledged pool mapped for the rest of the run.
 
 What a wrap costs: it shows the title's own physical pages, so it adds no memory to the process
 and takes no process address space (Metal gives it a GPU address range of its size). Measured on a
