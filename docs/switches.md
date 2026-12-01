@@ -174,7 +174,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_METAL_TEXTURE_BUDGET_MB` | int | unset | value | experimental | MiB of host texture copies to keep before evicting the least recently used; unset, 0 or not a number: no limit |
 | `BAREMETAL_MIRROR_BATCH` | bool | on | unless 0 | kill switch | 0 mirrors each descriptor of a range one at a time instead of as a batch |
 | `BAREMETAL_MIRROR_CACHE` | bool | on | unless 0 | kill switch | 0 disables the bounded descriptor-content cache, so each changed slot is decoded again |
-| `BAREMETAL_MIRROR_CACHE_KEEP` | bool | off | number | experimental | 1: a pool-table change drops only the cached descriptor snapshots it can have touched, not all |
+| `BAREMETAL_MIRROR_CACHE_KEEP` | bool | off | number | experimental | 1: a pool-table change keeps the cached descriptor snapshots it cannot have touched (#537, until 2026-12-15) |
 | `BAREMETAL_MIRROR_CACHE_LIMIT` | int | 8192 | value | experimental | Entries in the descriptor-content cache; unset, 0 or not a number gives 8192 |
 | `BAREMETAL_MIRROR_DEFER` | bool | on | unless 0 | kill switch | 0 takes the title lock at each device descriptor creation and copy instead of deferring it |
 | `BAREMETAL_NAMES_SKIP_PROTECTED` | bool | on | unless 0 | kill switch | 0 restores the old names-path test that counts every covered copy, heap-read or not |

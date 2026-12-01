@@ -77,6 +77,16 @@ pub(super) struct CachedMirror<E> {
     resign: bool,
 }
 
+/// `BAREMETAL_MIRROR_CACHE_KEEP` (#537, an experiment): whether a change of the pool table keeps
+/// the snapshots it cannot have touched ([`NativeHost::drop_moved_snapshots`]).
+pub(super) fn keep_untouched() -> bool {
+    let on = baremetal_core::switches::MIRROR_CACHE_KEEP.on();
+    if on {
+        tracing::info!("the mirror cache keeps the snapshots a pool-table change cannot have touched (BAREMETAL_MIRROR_CACHE_KEEP)");
+    }
+    on
+}
+
 impl<E> CachedMirror<E> {
     pub(super) fn current_memory(&self, memory: u64) -> bool {
         self.stamp.fixed_null || self.stamp.memory == memory
@@ -84,7 +94,7 @@ impl<E> CachedMirror<E> {
 
     /// Whether no change of the pool table over `changed` (title ranges, merged and sorted, as
     /// [`super::super::memory::PoolTable::changed_since`] gives them) can have changed what the
-    /// record decodes to. Only two kinds are judged, the rest count as touched:
+    /// record decodes to (#537). Only two kinds are judged, the rest count as touched:
     /// - a buffer view over title memory in one pool run or a wrap (its followed range is kept
     ///   with the snapshot): untouched when no changed range reaches the view's range, rounded
     ///   out to the title's 64 KiB pages as [`NativeHost::refresh_spans`] rounds;
@@ -94,7 +104,7 @@ impl<E> CachedMirror<E> {
     ///
     /// A view through a span, a null view left for a gap, and a view that names no single
     /// resource are not judged.
-    pub(super) fn untouched(&self, changed: &[(usize, usize)]) -> bool {
+    fn untouched(&self, changed: &[(usize, usize)]) -> bool {
         if self.span.is_some() {
             return false;
         }
@@ -112,13 +122,46 @@ impl<E> CachedMirror<E> {
     }
 
     /// The snapshot holds for pool-table generation `memory` too ([`Self::untouched`]).
-    pub(super) fn restamp(&mut self, memory: u64) {
+    fn restamp(&mut self, memory: u64) {
         Rc::make_mut(&mut self.stamp).memory = memory;
         self.resign = self.title.is_some();
     }
 }
 
 impl<B: DescriptorBackend> NativeHost<B> {
+    /// The pool table moved from generation `since` to `generation`: drops the snapshots made
+    /// under an earlier generation, since a snapshot holds what its record decoded to under the
+    /// pool table of its own. The steady world changes the table about twice a frame with no
+    /// pool released, and dropping them all had the frame's working set (about 3,000 views)
+    /// decoded again each time (#537). With `BAREMETAL_MIRROR_CACHE_KEEP` the ones the change
+    /// cannot have touched stay, stamped with this generation ([`CachedMirror::untouched`]); the
+    /// ranges that changed come from the pool table's log. All go as before when the log does
+    /// not reach back to `since`, or while a released pool is still to be forgotten
+    /// ([`Self::forget_released`] then drops what names its buffers).
+    pub(super) fn drop_moved_snapshots(&self, since: u64, generation: u64) {
+        let changed = (self.cache_keep && since < generation && !self.memory.released_pending())
+            .then(|| self.memory.changed_since(since))
+            .flatten();
+        let (mut kept, mut dropped) = (0u64, 0u64);
+        self.mirror_cache.borrow_mut().retain(|record, c| {
+            let mut keep = c.current_memory(generation);
+            // One whose resource was registered again since can never replay: it goes too, so
+            // that it does not hold the old texture or buffer until its record comes round again.
+            if !keep
+                && let Some(changed) = &changed
+                && c.untouched(changed)
+                && c.stamp.resources.is_none_or(|(key, version)| self.resource_version(key) == version)
+            {
+                c.restamp(generation);
+                (keep, kept) = (true, kept + 1);
+            }
+            dropped += u64::from(!keep);
+            self.note_cache_removal(*record, keep);
+            keep
+        });
+        super::super::mirror_cost::purged(kept, dropped);
+    }
+
     /// Eviction/release must let cached allocations go too, even if the record is never read
     /// again. Multi-resource stamps use the global epoch and cannot outlive any release.
     pub(super) fn forget_cached_resource(&self, key: usize) {
