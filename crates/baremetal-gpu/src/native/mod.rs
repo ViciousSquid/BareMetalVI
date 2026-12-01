@@ -37,6 +37,7 @@ pub(crate) mod content_hash;
 pub mod cpu_kind;
 pub mod cpu_watch;
 pub(crate) mod descriptor_trace;
+pub(crate) mod mirror_cost;
 pub mod descriptors;
 pub mod freed;
 mod entries;
@@ -163,3 +164,6 @@ mod tests;
 
 #[cfg(test)]
 mod vertex_tests;
+
+#[cfg(all(test, target_os = "macos"))]
+mod refusal_tests;

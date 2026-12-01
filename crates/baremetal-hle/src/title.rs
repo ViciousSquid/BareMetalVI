@@ -117,7 +117,7 @@ pub mod arm64 {
                 block.add(teb::OFF_STACK_LIMIT).cast::<usize>().read(),
             )
         };
-        // SAFETY: the loader's TEB and its leaked guest stack live as long as the thread.
+        // SAFETY: the loader owns both the TEB and the guest stack until thread teardown.
         unsafe { baremetal_rt::thread_init(block, lo as *mut u8, hi as *mut u8) };
         ATTACHED.set(true);
     }
@@ -234,7 +234,7 @@ pub mod arm64 {
         for (i, x) in xmm.iter_mut().enumerate() {
             *x = *ctx.xmm(i);
         }
-        if std::env::var_os("BAREMETAL_TRACE_RESUME").is_some() {
+        if baremetal_core::switches::TRACE_RESUME.on() {
             eprintln!("resume rip {:#x} ret {:#x} rsp {:#x}", ctx.rip, ret, ctx.gpr[4]);
         }
         // SAFETY: an unwound context at a landing pad, per the loader.
