@@ -1,6 +1,6 @@
-//! `baremetal run` on macOS (x86-64, the title under Rosetta): no Wine. The
-//! image is mapped by `baremetal_loader::native`, its imports bound against
-//! `baremetal-hle`, and the entry point run on a title thread. Everything the
+//! `baremetal run` on macOS (arm64, the title's code recompiled ahead of time with
+//! `tools/macos/lift-all.sh`): no Wine. The image is mapped by `baremetal_loader::native`,
+//! its imports bound against `baremetal-hle`, and the entry point run on a title thread. Everything the
 //! registry does not serve is bound to a logging stub (`--unimplemented`),
 //! so loading never stops at a missing export.
 //!
@@ -19,15 +19,11 @@ use baremetal_hle::modules::xmem_physical::{Observer, PoolInfo};
 use baremetal_hle::{HleResolver, HostPolicy};
 use baremetal_loader::native::dll::{self, TitleDll, WithTitleDlls};
 use baremetal_loader::native::{self, NativeImage, teb};
+use baremetal_loader::resolution;
 use baremetal_loader::{BindReport, ImportResolver, Provenance, Resolution, UnimplementedPolicy};
 use baremetal_pe::ImportSymbol;
 
 use crate::{Console, Unimplemented};
-
-/// Whether the object lookup's exit (#9) is placed when `BAREMETAL_LOOKUP_EXIT` is unset: on, so
-/// a lookup of an object freed while a job holds it no longer freezes the world. A host policy, not
-/// console behaviour: what orders the free behind the lookups on the console is not known.
-const LOOKUP_EXIT_DEFAULT: bool = true;
 
 /// Remembers who served each import, for the listing.
 struct Recording<'a> {
@@ -236,6 +232,7 @@ pub fn run(
     title_args: &[String],
     headless: bool,
 ) -> Result<u32> {
+    let resolution = execute.then(resolution::Requested::from_switches);
     baremetal_gpu::clock::initialize();
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     let bytes = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
@@ -256,9 +253,9 @@ pub fn run(
         image.info().image_base
     );
     // NativeImage is writable until bind() finalizes it. Nothing has run yet.
-    if execute {
+    if let Some(resolution) = resolution {
         use baremetal_loader::resolution::{Patched, Site};
-        if std::env::var_os("BAREMETAL_NO_HANG_WATCHDOG").is_none_or(|v| v != "0") {
+        if baremetal_core::switches::NO_HANG_WATCHDOG.on() {
             match known.map(|b| b.hang_watchdog).filter(|p| !p.is_empty()) {
                 Some(patches) => {
                     for p in patches {
@@ -285,63 +282,15 @@ pub fn run(
                 None => println!("hang watchdog  left on: unknown build"),
             }
         }
-        // The lookup exit and spin sites patch and watch x86 code, so the arm64 host skips them.
-        #[cfg(target_arch = "x86_64")]
-        {
-            let exit = known.and_then(|b| b.lookup_exit);
-            let asked = std::env::var("BAREMETAL_LOOKUP_EXIT").ok();
-            match exit.filter(|_| native::lookup_exit::wanted(asked.as_deref(), LOOKUP_EXIT_DEFAULT)) {
-                Some(e) => {
-                    let site = Site { at: e.miss.rva as usize, what: "object lookup's miss path", bytes: e.miss.original };
-                    // SAFETY: the image is mapped, writable, and not yet executing.
-                    let result = unsafe {
-                        baremetal_loader::resolution::write(
-                            image.base(),
-                            image.info().size_of_image as usize,
-                            &site,
-                            e.miss.replacement,
-                        )
-                    };
-                    match result {
-                        Patched::Done => {
-                            native::lookup_exit::arm(
-                                image.base(),
-                                native::lookup_exit::Sites {
-                                    miss: e.miss.rva as usize,
-                                    loop_head: e.loop_head as usize,
-                                    ret: e.ret as usize,
-                                },
-                            );
-                            println!("lookup exit    on at +{:#x} (#9)", e.miss.rva);
-                        }
-                        other => println!("lookup exit    not placed at +{:#x}: {other:?}", e.miss.rva),
-                    }
-                }
-                None if exit.is_some() => println!("lookup exit    off (BAREMETAL_LOOKUP_EXIT)"),
-                None => {}
-            }
-            if let Some(build) = known {
-                let sites: Vec<native::dump::SpinSite> = build
-                    .spin_sites
-                    .iter()
-                    .map(|r| native::dump::SpinSite {
-                        name: r.name,
-                        start: image.base() + r.start as usize,
-                        end: image.base() + r.end as usize,
-                    })
-                    .collect();
-                native::dump::add_spin_sites((image.base(), image.info().size_of_image as usize), &sites);
-            }
-        }
         // The recompiled code was compiled from the file: patches written into the mapped image do
         // not reach it. They take effect only through a lift of the patched copy (`examples/lift_input`).
-        #[cfg(target_arch = "aarch64")]
         println!("patches below  apply to lifted code only if the lift was made with examples/lift_input");
         // SAFETY: before bind/finalize, TLS callbacks, DllMain and the title entry point.
         unsafe {
-            baremetal_loader::resolution::apply_asked(
+            resolution::apply_requested(
                 image.base(),
                 image.info().size_of_image as usize,
+                resolution,
             );
         }
     }
@@ -461,7 +410,7 @@ pub fn run(
     let layer = layer.as_ptr();
     // Debugging aid: BAREMETAL_FRAME_DUMP=<seconds>,<file.ppm> saves the last frame presented and
     // logs the frame count and the shader work refused so far, once.
-    if let Some((secs, path)) = std::env::var("BAREMETAL_FRAME_DUMP")
+    if let Some((secs, path)) = baremetal_core::switches::FRAME_DUMP.var()
         .ok()
         .and_then(|v| {
             v.split_once(',')
@@ -484,6 +433,9 @@ pub fn run(
             }
         });
     }
+    let engagement_menu = known
+        .and_then(|build| build.engagement_menu)
+        .map(|menu| (image.base(), menu));
     let launch = Launch(image, dlls);
     let go = move || {
         let launch = launch;
@@ -498,7 +450,7 @@ pub fn run(
         go()?
     } else {
         // AppKit owns this (the main) thread; the title runs on its own.
-        crate::window::run(layer, go)?.unwrap_or(0)
+        crate::window::run(layer, engagement_menu, go)?.unwrap_or(0)
     };
     println!("title exited with {code}");
     Ok(code)

@@ -307,38 +307,45 @@ struct Lane {
 }
 
 impl Lane {
+    // Keep fragment setup out of the loop that advances every lane.
+    #[cold]
+    fn step_header(&mut self) {
+        let Some(b) = self.latch.take() else {
+            return;
+        };
+        self.need = true;
+        match self.phase {
+            0 => {
+                // The top two bits shrink the alphabet; width >= 3.
+                let group = self.width - (b >> 6);
+                self.model = group * 16 + (b & 15);
+                self.reset = b & 0x10 != 0;
+                self.long = b & 0x20 != 0;
+                self.left = 0;
+                self.phase = 1;
+            }
+            1 if self.long => {
+                self.left = b.into();
+                self.phase = 2;
+            }
+            1 => {
+                self.left = u32::from(b) + 1;
+                self.phase = 3;
+            }
+            _ => {
+                self.left = (u32::from(b) << 8 | self.left) + 257;
+                self.phase = 3;
+            }
+        }
+    }
+
     /// One step: take the latched byte (header, length or payload) and
     /// decode at most one symbol.
-    fn step(&mut self, t: &Tables) -> Result<(), Error> {
+    #[inline(always)]
+    fn step(&mut self, t: &Tables) {
         if self.phase != 3 {
-            let Some(b) = self.latch.take() else {
-                return Ok(());
-            };
-            self.need = true;
-            match self.phase {
-                0 => {
-                    // The top two bits shrink the alphabet; width >= 3.
-                    let group = self.width - (b >> 6);
-                    self.model = group * 16 + (b & 15);
-                    self.reset = b & 0x10 != 0;
-                    self.long = b & 0x20 != 0;
-                    self.left = 0;
-                    self.phase = 1;
-                }
-                1 if self.long => {
-                    self.left = b.into();
-                    self.phase = 2;
-                }
-                1 => {
-                    self.left = u32::from(b) + 1;
-                    self.phase = 3;
-                }
-                _ => {
-                    self.left = (u32::from(b) << 8 | self.left) + 257;
-                    self.phase = 3;
-                }
-            }
-            return Ok(());
+            self.step_header();
+            return;
         }
         let mut x = self.x;
         if x < LOW
@@ -379,7 +386,6 @@ impl Lane {
                 self.x = 0;
             }
         }
-        Ok(())
     }
 }
 
@@ -428,7 +434,7 @@ fn lanes(
             let bit = 1 << j;
             let before = taken;
             if !lane.stalled {
-                lane.step(t)?;
+                lane.step(t);
             }
             let waiting = lane.out.is_some() && done & bit != 0;
             if lane.need && !waiting && taken < ROUND_BYTES {
@@ -741,10 +747,19 @@ fn pbits(mode: u16) -> bool {
     matches!(mode, 0 | 1 | 3 | 6 | 7)
 }
 
+/// Only modes 4 and 5 have a channel rotation field.
+fn bc7_rotation(ctrl: u16) -> usize {
+    if matches!(ctrl & 7, 4 | 5) {
+        usize::from(ctrl >> 3 & 3)
+    } else {
+        0
+    }
+}
+
 /// Channel precisions: the p-bit is red's lowest bit; rotation swaps alpha
 /// with the rotated channel.
 fn bc7_precision(ctrl: u16) -> [u8; 4] {
-    let (mode, rot) = (ctrl & 7, usize::from(ctrl >> 3 & 3));
+    let (mode, rot) = (ctrl & 7, bc7_rotation(ctrl));
     let mut p = BC7_BITS[usize::from(mode)];
     if rot != 0 {
         p.swap(3, rot - 1);
@@ -849,7 +864,7 @@ fn bc7_pack(ep: &Bc7Ep, ix: &Bc7Ix, prec: [u8; 4], out: &mut [u8]) {
     let mode = ctrl & 7;
     let subsets = usize::from((ctrl & 0xff) >> 6);
     let part = usize::from(ctrl >> 8 & 63);
-    let rot = usize::from(ctrl >> 3 & 3);
+    let rot = bc7_rotation(ctrl);
     let mut w = Bits::default();
     w.put(1 << mode, u32::from(mode) + 1);
     match mode {
@@ -1339,6 +1354,45 @@ mod tests {
     }
 
     #[test]
+    fn bc7_modes_without_rotation_ignore_control_rotation_bits() {
+        let mut t = Tables::parse(&tables()).unwrap();
+        let mut record = [0; 32];
+        record[4..12].copy_from_slice(&[6, 12, 18, 24, 30, 36, 42, 48]);
+        record[12..22].copy_from_slice(&[2, 4, 6, 8, 10, 12, 14, 16, 18, 20]);
+        for (mode, subsets) in [(0, 3), (1, 2), (2, 3), (3, 2), (6, 1), (7, 2)] {
+            let ctrl = mode | (subsets << 6);
+            let mut unpack = |ctrl| {
+                t.ctrl7[0] = ctrl;
+                let mut block = [0; 16];
+                bc7([record.as_slice()].into_iter(), [block.as_mut_slice()].into_iter(), &t)
+                    .unwrap();
+                block
+            };
+            let expected = unpack(ctrl);
+            for rot in 1..=3 {
+                assert_eq!(unpack(ctrl | (rot << 3)), expected, "mode {mode}, bits {rot}");
+            }
+        }
+    }
+
+    #[test]
+    fn bc7_modes_four_and_five_keep_rotation() {
+        let mut t = Tables::parse(&tables()).unwrap();
+        let mut record = [0; 32];
+        record[4..12].copy_from_slice(&[6, 12, 18, 24, 30, 36, 42, 48]);
+        for mode in [4, 5] {
+            for rot in 1..=3 {
+                let ctrl = 0x40 | mode | (rot << 3);
+                t.ctrl7[0] = ctrl;
+                let mut block = [0; 16];
+                bc7([record.as_slice()].into_iter(), [block.as_mut_slice()].into_iter(), &t)
+                    .unwrap();
+                assert_eq!(u16::from(block[0]) >> (mode + 1) & 3, rot);
+            }
+        }
+    }
+
+    #[test]
     fn malformed_input_is_an_error() {
         let t = Tables::parse(&tables()).unwrap();
         let records: Vec<Vec<u8>> = (0..64u8)
@@ -1470,7 +1524,7 @@ mod tests {
                             left: 1,
                             ..Default::default()
                         };
-                        lane.step(&t).unwrap();
+                        lane.step(&t);
                         let (sym, next) = reference_decode(&t, model, x);
                         assert_eq!(
                             (lane.out, lane.x),
@@ -1570,8 +1624,8 @@ mod tests {
     #[test]
     #[ignore = "needs the format tables and reference chunks"]
     fn reference_chunks() {
-        let tables = std::env::var_os("BAREMETAL_BCPACK_TABLES").expect("BAREMETAL_BCPACK_TABLES");
-        let cases = std::env::var_os("BAREMETAL_BCPACK_CASES").expect("BAREMETAL_BCPACK_CASES");
+        let tables = baremetal_core::switches::BCPACK_TABLES.var_os().expect(baremetal_core::switches::BCPACK_TABLES.name);
+        let cases = baremetal_core::switches::BCPACK_CASES.var_os().expect(baremetal_core::switches::BCPACK_CASES.name);
         let t = Tables::parse(&std::fs::read(tables).unwrap()).unwrap();
         let mut n = 0;
         for entry in std::fs::read_dir(cases).unwrap() {

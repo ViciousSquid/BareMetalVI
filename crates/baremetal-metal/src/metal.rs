@@ -23,7 +23,7 @@ pub struct Metal {
     /// off = named by the encoders that use them.
     pub(crate) pool_sets: bool,
     /// The set of the title's pool buffers, made when the first one is.
-    pool_set: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
+    pub(crate) pool_set: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
     /// What the encoders did to make buffers resident, for the tests and the frame line.
     pub(crate) counts: std::cell::Cell<ResidencyCounts>,
     /// Compiled pipelines kept across runs, opened at the first pipeline (when the cache folder is set).
@@ -42,6 +42,8 @@ pub struct Metal {
     /// The most passes of a submission in one command buffer (`BAREMETAL_PASSES_PER_BUFFER`;
     /// default 0: no limit).
     pub(crate) passes_per_buffer: usize,
+    /// Fold a full clear into the next render pass when the attachments and ordering permit it.
+    pub(crate) fold_render_clears: bool,
     /// `BAREMETAL_METAL_REQUEST_RESIDENCY=1`: each heap's set asks to stay resident between the
     /// command buffers that use it (`requestResidency` after each commit), instead of being made
     /// resident again for each one.
@@ -53,6 +55,10 @@ pub struct Metal {
     /// Tracing: the gate buffers of the indirect dispatches encoded since the last commit.
     pub(crate) trace_args: std::cell::RefCell<Vec<(String, usize, usize)>>,
     pub(crate) ambient: std::cell::RefCell<crate::gfx::ambient::Ambient>,
+    /// `BAREMETAL_UPSCALER=9-check`'s MetalFX candidates (#745).
+    pub(crate) metalfx: std::cell::RefCell<crate::gfx::metalfx_check::Check>,
+    /// `BAREMETAL_UPSCALER=9`'s MetalFX scaler (#745).
+    pub(crate) metalfx_upscale: std::cell::RefCell<crate::gfx::metalfx_upscale::Upscale>,
     pub(crate) pipe_names: std::cell::RefCell<std::collections::HashMap<usize, String>>,
     /// `BAREMETAL_PASS_TIMING=1`: GPU time per pass (`pass_timing.rs`).
     pub(crate) pass_timing: Option<crate::pass_timing::PassTiming>,
@@ -85,6 +91,70 @@ pub struct Metal {
     pub(crate) samplers: std::cell::RefCell<
         Vec<(crate::resources::SamplerDesc, Retained<ProtocolObject<dyn MTLSamplerState>>)>,
     >,
+    /// The depth-stencil state of a default descriptor, bound by a render encoder when a draw
+    /// without one follows a draw with one (`gfx.rs`): made here, so encoding allocates none.
+    pub(crate) default_depth: crate::gfx::DepthState,
+    /// `BAREMETAL_TEXBUF_WINDOW=1`: read-only typed views that start in the same window of 256
+    /// elements share one texture buffer (`write_typed_buffer`).
+    pub(crate) texbuf_window: bool,
+    /// `BAREMETAL_PRIVATE_TARGETS=N` (#745 C4.1): colour render targets at least `N` pixels wide
+    /// are made with private storage, which the GPU may keep compressed; 0 keeps shared storage.
+    pub(crate) private_targets: usize,
+    /// The queue of the blits that copy the CPU's bytes to and from private textures, made at the
+    /// first such copy.
+    pub(crate) stage_queue: std::cell::OnceCell<Option<Retained<ProtocolObject<dyn MTLCommandQueue>>>>,
+    /// `BAREMETAL_SIDE_QUEUE` (#745 C5.1): the programs (hex hashes, lower case) whose compute
+    /// passes run on a second queue of the submitting queue until the next barrier.
+    pub(crate) side_programs: Vec<String>,
+    /// The second queue of each queue that moved a pass there, by the first queue's pointer.
+    pub(crate) sides: std::cell::RefCell<std::collections::HashMap<usize, crate::gfx::Side>>,
+    /// Compute passes moved to a second queue so far.
+    pub(crate) side_moves: std::cell::Cell<u64>,
+}
+
+/// `BAREMETAL_PRIVATE_TARGETS`: the narrowest colour render target made private, 0 for none.
+/// A value that is not a whole number counts as 0, with a warning.
+fn private_targets() -> usize {
+    let Ok(raw) = baremetal_core::switches::PRIVATE_TARGETS.var() else {
+        return 0;
+    };
+    let width = raw.trim().parse::<usize>().unwrap_or_else(|_| {
+        tracing::warn!(value = %raw, "BAREMETAL_PRIVATE_TARGETS is not a whole number: off");
+        0
+    });
+    if width > 0 {
+        tracing::info!(width, "metal: colour render targets this wide or wider use private storage (BAREMETAL_PRIVATE_TARGETS)");
+    }
+    width
+}
+
+/// `BAREMETAL_SIDE_QUEUE`: the hex hashes listed, lower case; none when unset or empty.
+fn side_programs() -> Vec<String> {
+    let Ok(raw) = baremetal_core::switches::SIDE_QUEUE.var() else {
+        return Vec::new();
+    };
+    let list: Vec<String> = raw
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(|h| h.trim().trim_start_matches("0x").to_ascii_lowercase())
+        .filter(|h| h.len() >= 8 && h.chars().all(|c| c.is_ascii_hexdigit()))
+        .collect();
+    if !list.is_empty() {
+        tracing::info!(programs = ?list, "metal: compute passes of these programs run on a second queue until the next barrier (BAREMETAL_SIDE_QUEUE)");
+    } else if !raw.trim().is_empty() {
+        tracing::warn!(value = %raw, "BAREMETAL_SIDE_QUEUE names no hex hash of 8 or more digits: off");
+    }
+    list
+}
+
+/// `BAREMETAL_TEXBUF_WINDOW` as asked, but off (with a log line) when the converter does not
+/// convert typed buffers with unaligned-typed support (`BAREMETAL_MSC_UNALIGNED_TYPED=0`, or a
+/// converter without the symbol): the shader would then ignore the element offset the shared
+/// texture relies on, and read the wrong elements of almost every typed view.
+fn texbuf_window_on(asked: bool, unaligned_typed: bool) -> bool {
+    if asked && !unaligned_typed {
+        tracing::warn!("BAREMETAL_TEXBUF_WINDOW is off: the converter has no unaligned typed buffers (MSC_UNALIGNED_TYPED)");
+    }
+    asked && unaligned_typed
 }
 
 /// The most passes of a submission in one command buffer unless `BAREMETAL_PASSES_PER_BUFFER` says
@@ -226,6 +296,8 @@ pub struct Queue(
     /// Metal's hazard tracking cannot see those accesses: command buffers wait for the one before
     /// through this event (and encoders within one through a fence), counted by `.3`.
     /// A shared event, so that a command buffer the GPU fails can still be paid on the CPU.
+    /// Without sets it counts only submissions that held their signals behind fills Metal would
+    /// not re-encode, which the CPU pays (`submit_passes`, #478).
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
     pub(crate) std::cell::Cell<u64>,
 );
@@ -411,7 +483,7 @@ pub struct Buffer {
     pub(crate) resident: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
     /// Texture-buffer views by offset, fitted width, pixel format and writable usage. Metal's
     /// views retain `buf`, but `buf` does not retain them; the Rust owner is not a retain cycle.
-    pub(crate) views: std::cell::RefCell<std::collections::HashMap<
+    pub(crate) views: std::cell::RefCell<baremetal_core::fast_hash::HashMap<
         (usize, usize, usize, bool), Retained<ProtocolObject<dyn MTLTexture>>,
     >>,
 }
@@ -470,25 +542,33 @@ fn physical_memory() -> u64 {
 /// buffer that uses the heap, so residency follows the frame. Naming it to every encoder with
 /// `useResource` instead (`0`) cost the kernel about 155 ms per drawing render pass in the title's
 /// world, whose heap names 37,000 allocations. The title's pool buffers stay named by the
-/// encoders that use them: in a set on the queue (`1`) all of title memory (about 6.7 GB) is
-/// resident for the whole process, which on an 18 GB Mac preceded
-/// `kIOGPUCommandBufferCallbackErrorTimeout` and `...OutOfMemory`.
+/// encoders that use them on Macs with at most 16 GiB (#8), even when sets are forced.
+/// Adding a pool set to each queue pins title memory alongside the descriptor heaps.
 ///
 /// Guess: the heaps' sets are safe from 32 GiB. The world's heap set holds 17 to 18 GB, more
 /// than a 16 or 18 GB Mac has, and none has run it: until one has, a smaller Mac keeps
 /// `useResource` unless `heap` asks for the sets.
+///
+/// From 48 GiB the pool's queue set is the default too (#530): named per encoder, the pool's
+/// no-copy buffers over title memory are wired again for each command buffer, and once the
+/// system has trimmed part of them (memory asked for elsewhere around the world's first scene
+/// change) a 70pct run never recovers: about 1 GB goes in and out of residency every second and
+/// the frame goes from about 270 to 360-540 ms. In the queue set they stay resident, and the GPU
+/// memory in use is the same 22 GB. Guess: 32 to 47 GiB Macs keep the encoders' naming until
+/// one has run the world with the set.
 fn residency_mode(asked: Option<&str>, supported: bool, memory: u64) -> (bool, bool) {
     match asked {
         Some("0") => (false, false),
         Some("heap") => (supported, false),
-        Some(_) => (supported, supported),
-        None => (supported && memory >= 32 << 30, false),
+        Some(_) => (supported, supported && memory > 16 << 30),
+        None => (supported && memory >= 32 << 30, supported && memory >= 48 << 30),
     }
 }
 
 impl Queue {
     /// The value the queue's order event has reached and the number of command buffers encoded
-    /// with it: equal when every one of them has finished (0 and 0 when the host does not order).
+    /// with it: equal when every one of them has finished (when the host does not order, 0 and 0
+    /// unless a submission held its signals, see `Queue`'s order event).
     pub fn order_state(&self) -> (u64, u64) {
         (self.2.signaledValue(), self.3.get())
     }
@@ -501,7 +581,7 @@ impl Metal {
     pub fn new() -> Result<Metal, String> {
         let dev = MTLCreateSystemDefaultDevice().ok_or("no Metal device")?;
         let pass_timing = crate::pass_timing::PassTiming::new(&dev);
-        let asked = std::env::var("BAREMETAL_METAL_RESIDENCY_SETS").ok();
+        let asked = baremetal_core::switches::METAL_RESIDENCY_SETS.var().ok();
         let memory = physical_memory();
         let (residency_sets, pool_sets) = residency_mode(asked.as_deref(), sets_supported(&dev), memory);
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -532,9 +612,16 @@ impl Metal {
                 unsafe { std::ptr::write_bytes(b.contents().as_ptr().cast::<u8>(), 0, 4 * crate::gfx::GATE_STATS_WORDS) };
                 (b, std::cell::Cell::new(0.0))
             });
+        let default_depth = crate::gfx::new_depth_state(&dev, &MTLDepthStencilDescriptor::new())
+            .ok_or("Metal made no default depth-stencil state")?;
+        let msc = Msc::try_open_default().map(std::sync::Arc::new);
+        let texbuf_window = texbuf_window_on(
+            baremetal_core::switches::TEXBUF_WINDOW.on(),
+            msc.as_ref().is_ok_and(|m| m.converts_unaligned_typed()),
+        );
         Ok(Metal {
             dev,
-            msc: Msc::try_open_default().map(std::sync::Arc::new),
+            msc,
             residency_sets,
             pool_sets,
             pool_set: Default::default(),
@@ -551,9 +638,12 @@ impl Metal {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(PASSES_PER_BUFFER),
+            fold_render_clears: baremetal_core::switches::METAL_FOLD_RENDER_CLEARS.on(),
             request_residency: baremetal_core::env_on("BAREMETAL_METAL_REQUEST_RESIDENCY"),
             committed: Default::default(),
-            ambient: Default::default(),
+            ambient: std::cell::RefCell::new(crate::gfx::ambient::Ambient::new()),
+            metalfx: Default::default(),
+            metalfx_upscale: Default::default(),
             pipe_names: Default::default(),
             pass_timing,
             samples: Default::default(),
@@ -568,7 +658,21 @@ impl Metal {
             cb_fills: Default::default(),
             kept_until_done: Default::default(),
             samplers: Default::default(),
+            default_depth,
+            texbuf_window,
+            private_targets: private_targets(),
+            stage_queue: Default::default(),
+            side_programs: side_programs(),
+            sides: Default::default(),
+            side_moves: Default::default(),
         })
+    }
+
+    /// A test backend with both a Metal device and a working shader converter.
+    pub fn for_shader_test() -> Option<Self> {
+        let metal = crate::msc::test_resource(Self::new())?;
+        crate::msc::test_resource(metal.msc())?;
+        Some(metal)
     }
 
     pub(crate) fn msc(&self) -> Result<&Msc, String> {
@@ -591,6 +695,25 @@ impl Metal {
     pub(crate) fn with_pass_timing(mut self) -> Metal {
         self.pass_timing = crate::pass_timing::PassTiming::on(&self.dev);
         self
+    }
+
+    /// Colour render targets at least `width` pixels wide in private storage (0: none), whatever
+    /// `BAREMETAL_PRIVATE_TARGETS` says.
+    pub fn with_private_targets(mut self, width: usize) -> Metal {
+        self.private_targets = width;
+        self
+    }
+
+    /// Compute passes of the programs whose names contain one of `hashes` run on a second queue
+    /// (`BAREMETAL_SIDE_QUEUE`), whatever the switch says.
+    pub fn with_side_queue(mut self, hashes: &[&str]) -> Metal {
+        self.side_programs = hashes.iter().map(|h| h.to_ascii_lowercase()).collect();
+        self
+    }
+
+    /// Compute passes moved to a second queue so far (`BAREMETAL_SIDE_QUEUE`).
+    pub fn side_passes(&self) -> u64 {
+        self.side_moves.get()
     }
 
     /// At most `n` passes of a submission in one command buffer (0: no limit).
@@ -656,12 +779,18 @@ type Job = Box<dyn FnOnce() + Send>;
 /// the one a frame may be waiting for, behind those earlier frames put off.
 static JOBS: (std::sync::Mutex<Vec<Job>>, std::sync::Condvar) = (std::sync::Mutex::new(Vec::new()), std::sync::Condvar::new());
 
-/// Runs `job` on one of the `pipeline-compile` threads (as many as cores, started at the first).
+/// Runs `job` on one of the `pipeline-compile` threads, started at the first: the performance
+/// cores but two, at the lowest priority of the default QoS class, like the shader prewarm pool.
+/// Metal's compiler service runs a request at the QoS of the thread that sends it, so one thread
+/// per core at the default priority took every core from the title's threads while a cold world
+/// came into view, and the frame stopped until the backlog was gone (#605).
 fn compile_later(job: Job) {
     static THREADS: std::sync::Once = std::sync::Once::new();
     THREADS.call_once(|| {
-        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        for _ in 0..baremetal_platform::thread::pool_size(cores) {
             let _ = std::thread::Builder::new().name("pipeline-compile".into()).spawn(|| {
+                baremetal_platform::thread::lower_priority();
                 loop {
                     let mut jobs = JOBS.0.lock().unwrap_or_else(|e| e.into_inner());
                     let job = loop {
@@ -825,11 +954,21 @@ pub(crate) struct Compiler {
 // SAFETY: Metal's devices may be used from any thread; the converter and the archive are `Sync`.
 unsafe impl Send for Compiler {}
 
+/// The compiler-crash memo's key of a compute pipeline: its DXIL, and the converter target its
+/// library was made for when there is one (`BAREMETAL_MSC_TARGET=1`, #745), so a crash with one
+/// library does not refuse the other. Without a target the key is the DXIL's alone, as before.
+fn crash_key(dxil: &[u8], target: Option<&str>) -> String {
+    match target {
+        Some(t) => crate::disk::key(&[dxil, t.as_bytes()]),
+        None => crate::disk::key(&[dxil]),
+    }
+}
+
 impl Compiler {
     /// DXIL to a compute pipeline state: converted, loaded, then from the archive or compiled.
     fn compute(&self, dxil: &[u8], layout: Option<&RootLayout>) -> Result<ComputeState, String> {
         // A pipeline that crashed Metal's compiler on an earlier run would only crash it again.
-        let crash_key = crate::disk::key(&[dxil]);
+        let crash_key = crash_key(dxil, self.msc.target_key());
         if crate::disk::crashed(crash_key.as_bytes()) {
             return Err("Metal's compiler crashed on it on an earlier run".into());
         }
@@ -884,6 +1023,10 @@ impl ComputeBackend for Metal {
 
     fn work_done(&self, mark: u64) -> bool {
         crate::gfx::work_done(mark)
+    }
+
+    fn reclaim_completed(&self) {
+        self.let_go_of_done();
     }
 
     fn traces_fills(&self) -> bool {
@@ -959,10 +1102,6 @@ impl ComputeBackend for Metal {
         })
     }
 
-    fn reclaim_completed(&self) {
-        self.let_go_of_done();
-    }
-
     fn wrap_title_span(&self, len: usize, pieces: &[(usize, *mut u8, usize)]) -> Result<(Buffer, *mut u8), String> {
         let (ptr, len) = crate::mem::Stitch::new(len, pieces)?.into_raw();
         let p = NonNull::new(ptr.cast()).ok_or("null stitched memory")?;
@@ -990,13 +1129,40 @@ impl ComputeBackend for Metal {
             Buffer {
                 buf,
                 base: ptr,
-                pool: true,
+                // Transient stitched spans stay encoder-named instead of joining `pool_set`, so
+                // each command buffer retains the buffer directly until Metal's Stitch deallocator runs.
+                pool: false,
                 gpu: Default::default(),
                 resident: Default::default(),
                 views: Default::default(),
             },
             ptr,
         ))
+    }
+
+    fn wrap_title_alias(&self, ptr: *mut u8, len: usize) -> Result<Buffer, String> {
+        let p = NonNull::new(ptr.cast()).ok_or("null title alias")?;
+        // SAFETY: the caller keeps `ptr..ptr+len` mapped while the buffer and its work live.
+        let buf = unsafe {
+            self.dev
+                .newBufferWithBytesNoCopy_length_options_deallocator(
+                    p,
+                    len,
+                    MTLResourceOptions::StorageModeShared,
+                    None,
+                )
+        }
+        .ok_or("newBufferWithBytesNoCopy refused the alias range (alignment or size)")?;
+        Ok(Buffer {
+            buf,
+            base: ptr,
+            // Transient virtual-address aliases stay encoder-named instead of joining `pool_set`
+            // so `prune_aliases` / `forget_released` never mutate `pool_set` behind in-flight work.
+            pool: false,
+            gpu: Default::default(),
+            resident: Default::default(),
+            views: Default::default(),
+        })
     }
 
     fn host_buffer(&self, len: usize) -> Result<(Buffer, *mut u8), String> {
@@ -1065,7 +1231,9 @@ impl ComputeBackend for Metal {
     }
 
     fn name_pipeline(&self, p: &Pipeline, name: &str) {
-        if self.trace_fails || self.gate_stats.is_some() || self.pass_timing.is_some() || crate::gfx::indirect_trace().is_some() {
+        if self.trace_fails || self.gate_stats.is_some() || self.pass_timing.is_some() || crate::gfx::indirect_trace().is_some()
+            || !self.side_programs.is_empty()
+        {
             let key = Retained::as_ptr(&p.0) as *const u8 as usize;
             self.pipe_names.borrow_mut().insert(key, name.to_string());
         }
@@ -1174,13 +1342,51 @@ impl ComputeBackend for Metal {
 
 #[cfg(test)]
 mod tests {
+    /// The window switch needs the converter's unaligned typed buffers; without them it is off.
+    #[test]
+    fn texbuf_window_needs_unaligned_typed_buffers() {
+        assert!(super::texbuf_window_on(true, true));
+        assert!(!super::texbuf_window_on(true, false));
+        assert!(!super::texbuf_window_on(false, true));
+        assert!(!super::texbuf_window_on(false, false));
+    }
+
+    /// A compute pipeline's crash memo is apart with a converter target, and as before without
+    /// one, so default runs keep what earlier runs remembered (#745).
+    #[test]
+    fn the_crash_key_holds_the_converter_target() {
+        let dxil = &b"dxil"[..];
+        assert_eq!(super::crash_key(dxil, None), crate::disk::key(&[dxil]));
+        let apple9 = super::crash_key(dxil, Some("min-gpu-family 1009 macos 26.0.0"));
+        assert_ne!(apple9, super::crash_key(dxil, None));
+        assert_ne!(apple9, super::crash_key(dxil, Some("min-gpu-family 1010 macos 26.0.0")));
+    }
+
     /// Every queue `create_queue` makes is counted (#20).
     #[test]
     fn command_queues_are_counted() {
-        let Ok(metal) = Metal::new() else { return };
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else { return };
         let before = queues_made();
         let _queues = [metal.create_queue().unwrap(), metal.create_queue().unwrap()];
         assert!(queues_made() >= before + 2);
+    }
+
+    /// Pipeline compiles run below the title's threads: Metal's compiler service takes the QoS of
+    /// the thread that asks, and a pool at the default priority starved the frame (#605).
+    #[test]
+    fn pipeline_compiles_run_at_the_lowest_default_priority() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        compile_later(Box::new(move || {
+            let _ = tx.send((
+                std::thread::current().name().map(str::to_owned),
+                baremetal_platform::thread::current_qos(),
+            ));
+        }));
+        let (name, qos) = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a compile thread ran the job");
+        assert_eq!(name.as_deref(), Some("pipeline-compile"));
+        assert_eq!(qos, (baremetal_platform::thread::QOS_CLASS_DEFAULT, -15));
     }
 
     use super::*;
@@ -1197,10 +1403,10 @@ mod tests {
         if !std::path::Path::new(crate::msc::DEFAULT_DYLIB).exists()
             && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none()
         {
-            eprintln!("skipped: Metal Shader Converter not installed");
+            crate::msc::skip_or_fail("Metal Shader Converter not installed");
             return None;
         }
-        Some(Metal::new().unwrap())
+        Metal::for_shader_test()
     }
 
     /// Three arrays in one zero-copy buffer: a, b, c.
@@ -1257,6 +1463,51 @@ mod tests {
             count: None,
             barrier_before: true,
         }
+    }
+
+    /// `BAREMETAL_SIDE_QUEUE` (#745 C5.1): a compute pass that the next pass does not wait for
+    /// runs on a second queue, beside that pass; the pass after the next barrier reads what it
+    /// wrote, and the submission's fence signal follows it too.
+    #[test]
+    fn a_pass_on_the_second_queue_is_done_by_the_next_barrier() {
+        use crate::resources::{GraphicsBackend, Pass, PassSubmission};
+        let Some(m) = backend() else { return };
+        let m = m.with_side_queue(&["00000000C51C51C5"]);
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let q = m.create_queue().unwrap();
+        let done = m.create_fence(0).unwrap();
+        let p = m.create_compute_pipeline(AFFINE).unwrap();
+        m.name_pipeline(&p, "compute 00000000c51c51c5 by thread counts");
+        let mem = Mem::new(&m);
+        for round in 0..8u32 {
+            mem.set(0, |i| i as u32 + round);
+            mem.set(1, |_| 0);
+            mem.set(2, |_| 0);
+            // b = 2a + 1, moved: the next pass is in its wave.
+            let moved = [step(&m, &p, &mem, (0, 1), (2, 1))];
+            // c = 5a, beside it on the first queue; stays, a barrier follows it.
+            let beside = [Dispatch { barrier_before: false, ..step(&m, &p, &mem, (0, 2), (5, 0)) }];
+            // c = 3b, after the barrier.
+            let after = [step(&m, &p, &mem, (1, 2), (3, 0))];
+            // b = b * 1, alone at the end: nothing after it to run beside, so it stays.
+            let last = [step(&m, &p, &mem, (1, 1), (1, 0))];
+            m.submit_passes(
+                &q,
+                &PassSubmission {
+                    waits: &[],
+                    passes: &[Pass::Compute(&moved), Pass::Compute(&beside), Pass::Compute(&after), Pass::Compute(&last)],
+                    signals: &[(&done, u64::from(round) + 1)],
+                },
+            )
+            .unwrap();
+            assert!(m.wait(&done, u64::from(round) + 1, 5000), "round {round} did not complete");
+            for j in 0..N {
+                let a = j as u32 + round;
+                assert_eq!(mem.get(1, j), 2 * a + 1, "round {round}: b[{j}]");
+                assert_eq!(mem.get(2, j), 3 * (2 * a + 1), "round {round}: c[{j}] read b before the second queue wrote it");
+            }
+        }
+        assert_eq!(m.side_passes(), 8, "one pass a round moves");
     }
 
     /// The D3D12 pattern of the title: queue A dispatches and signals fence N; queue B waits for N
@@ -1378,18 +1629,21 @@ mod tests {
         assert!((0..N).all(|i| mem.get(0, i) == SUBS as u32));
     }
 
-    /// The heaps' sets are the default only from 32 GiB (the world's set holds 17 to 18 GB), `heap`
-    /// forces them on any Mac, `0` names everything per encoder and `1` adds the pool's queue set.
+    /// The heaps' sets are the default only from 32 GiB (the world's set holds 17 to 18 GB) and the
+    /// pool's queue set only from 48 GiB, `heap` forces the heaps' sets alone on any Mac, `0` names
+    /// everything per encoder and `1` adds the pool's queue set above 16 GiB.
     #[test]
     fn the_default_residency_mode_follows_the_macs_memory() {
         const GIB: u64 = 1 << 30;
         assert_eq!(residency_mode(None, true, 18 * GIB), (false, false));
         assert_eq!(residency_mode(None, true, 32 * GIB), (true, false));
+        assert_eq!(residency_mode(None, true, 48 * GIB), (true, true));
         assert_eq!(residency_mode(None, false, 64 * GIB), (false, false));
         assert_eq!(residency_mode(Some("heap"), true, 16 * GIB), (true, false));
         assert_eq!(residency_mode(Some("heap"), false, 16 * GIB), (false, false));
         assert_eq!(residency_mode(Some("0"), true, 64 * GIB), (false, false));
-        assert_eq!(residency_mode(Some("1"), true, 16 * GIB), (true, true));
+        assert_eq!(residency_mode(Some("1"), true, 16 * GIB), (true, false));
+        assert_eq!(residency_mode(Some("1"), true, 24 * GIB), (true, true));
         assert!(physical_memory() >= GIB);
     }
 

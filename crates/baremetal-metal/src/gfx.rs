@@ -11,6 +11,13 @@ use crate::metal::{Buffer, Metal, Queue};
 use crate::resources::*;
 
 pub(crate) mod ambient;
+pub(crate) mod metalfx_check;
+pub mod metalfx_upscale;
+mod buffer_batch;
+mod clear_fold;
+mod compute_barriers;
+mod sealed_heap;
+pub use sealed_heap::SealedHeap;
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -49,69 +56,6 @@ fn render_stages(bits: u8) -> MTLRenderStages {
         s |= MTLRenderStages::Fragment;
     }
     s
-}
-
-#[derive(Clone, Copy)]
-struct ComputeBufferAccess {
-    start: u64,
-    end: u64,
-    writes: bool,
-}
-
-impl ComputeBufferAccess {
-    fn conflicts(self, other: Self) -> bool {
-        (self.writes || other.writes) && self.start < other.end && other.start < self.end
-    }
-}
-
-/// Raw and texture-buffer descriptors both store the buffer GPU address and its byte length.
-/// Compare those ranges so that two heap entries for the same memory still order each other.
-fn compute_buffer_accesses(d: &crate::backend::Dispatch<'_, Metal>, out: &mut Vec<ComputeBufferAccess>) {
-    let Some(heap) = d.heaps.resource else { return };
-    let entries = heap.buf().contents().as_ptr().cast::<[u64; 3]>();
-    for range in d.heap_access.ranges {
-        for index in range.start..range.end.min(heap.count) {
-            // SAFETY: the entry lies in this live resource heap. The caller is encoding a
-            // prepared submission and the title excludes descriptor writes during use.
-            let [start, _, metadata] = unsafe { entries.add(index).read_volatile() };
-            let size = u64::from(metadata as u32);
-            if start != 0 && size != 0 {
-                out.push(ComputeBufferAccess { start, end: start.saturating_add(size), writes: range.writes });
-            }
-        }
-    }
-}
-
-/// A conflict starts a new compute wave. An explicit title barrier already
-/// orders all earlier accesses, so only the new dispatch belongs to that wave.
-fn order_compute_buffers(
-    wave: &mut Vec<ComputeBufferAccess>,
-    next: &[ComputeBufferAccess],
-    barrier_before: bool,
-) -> bool {
-    let barrier = barrier_before
-        || next.iter().any(|access| wave.iter().any(|prior| access.conflicts(*prior)));
-    if barrier {
-        wave.clear();
-    }
-    wave.extend_from_slice(next);
-    barrier
-}
-
-#[test]
-fn compute_buffer_barriers_order_overlapping_reads_and_writes() {
-    let clear = ComputeBufferAccess { start: 0x1000, end: 0x1400, writes: true };
-    let atomic_alias = ComputeBufferAccess { start: 0x1100, end: 0x1400, writes: true };
-    let adjacent = ComputeBufferAccess { start: 0x1400, end: 0x1800, writes: true };
-    let read = ComputeBufferAccess { writes: false, ..clear };
-    let mut wave = Vec::new();
-    assert!(!order_compute_buffers(&mut wave, &[clear], false));
-    assert!(!order_compute_buffers(&mut wave, &[adjacent], false));
-    assert!(order_compute_buffers(&mut wave, &[atomic_alias], false));
-    assert!(order_compute_buffers(&mut wave, &[read], false));
-    assert!(!order_compute_buffers(&mut wave, &[read], false));
-    assert!(order_compute_buffers(&mut wave, &[], true));
-    assert!(!order_compute_buffers(&mut wave, &[clear], false));
 }
 
 type MtlFence = Retained<ProtocolObject<dyn MTLFence>>;
@@ -232,6 +176,19 @@ impl<'a> Order<'a> {
 
 type Ordering<'a> = Option<&'a Order<'a>>;
 
+/// A clear or copy reaches attachments outside the dispatch's shader bindings.
+fn isolates_clear_blit_wave(pass: &Pass<'_, Metal>) -> bool {
+    match pass {
+        Pass::Blit(_) | Pass::ClearColorRects { .. } => true,
+        Pass::Render(rp) => rp.draws.is_empty()
+            && (rp.color.iter().any(|target| target.clear.is_some())
+                || rp.depth.as_ref().is_some_and(|target| {
+                    target.clear.is_some() || target.clear_stencil.is_some()
+                })),
+        Pass::Compute(_) | Pass::Ambient(_) | Pass::Upscale(_) => false,
+    }
+}
+
 /// `IRDescriptorTableEntry`: `{ gpuVA, textureViewID, metadata }`.
 const ENTRY: usize = 24;
 
@@ -275,6 +232,8 @@ pub struct Heap {
     /// Committed allocations, excluding the heap buffer (which stays until Drop).
     in_set: RefCell<HashSet<usize>>,
     dirty: Cell<bool>,
+    /// A live heap that entered the legacy encoder cannot become a sealed generation.
+    published: Cell<bool>,
     /// Overwritten or cleared typed views waiting to be handed to `keep_until_done` without
     /// triggering a full residency-set reconcile when membership did not change.
     views_dirty: Cell<bool>,
@@ -317,16 +276,19 @@ pub(crate) struct RetiredHeap {
 
 impl Drop for RetiredHeap {
     fn drop(&mut self) {
-        // MTLResidencySet does not retain allocations: detach everything and commit before
-        // `_buf` and allocations are dropped.
-        let Some(_changes) = RESIDENCY.changes() else { return };
-        if self.requested {
-            crate::metal::residency_timed("end", Some(&self.set), || self.set.endResidency());
-        }
-        self.set.removeAllAllocations();
-        let _commit = Timer::counted(Metric::SetCommit, Metric::SetCommits);
-        crate::metal::residency_timed("heap_commit", Some(&self.set), || self.set.commit());
+        retire_residency_set(&self.set, self.requested);
     }
+}
+
+/// Metal residency sets do not retain allocations. Detach them while their owners are still live.
+fn retire_residency_set(set: &ProtocolObject<dyn MTLResidencySet>, requested: bool) {
+    let Some(_changes) = RESIDENCY.changes() else { return };
+    if requested {
+        crate::metal::residency_timed("end", Some(set), || set.endResidency());
+    }
+    set.removeAllAllocations();
+    let _commit = Timer::counted(Metric::SetCommit, Metric::SetCommits);
+    crate::metal::residency_timed("heap_commit", Some(set), || set.commit());
 }
 
 /// Prepared Metal descriptor words and ownership, independent of any heap slot. Sampler IDs
@@ -347,9 +309,7 @@ impl Heap {
     }
 
     pub fn capture_descriptor(&self, index: usize) -> Descriptor {
-        assert!(index < self.count);
-        // SAFETY: the checked slot is live; the descriptor writer excludes concurrent GPU use.
-        let words = unsafe { self.buf().contents().as_ptr().cast::<[u64; 3]>().add(index).read() };
+        let words = self.argument_words(index);
         let keep = match &self.dense {
             Some(dense) => dense.borrow().get(index).map(|(_, r, view)| Rc::new((r.clone(), view.cloned()))),
             None => self.refs.borrow().get(&index).cloned(),
@@ -589,6 +549,8 @@ pub struct Texture {
     tex: Retained<ProtocolObject<dyn MTLTexture>>,
     /// What the pixels are as Metal reads them: sizes the CPU transfers' bounds check.
     format: Format,
+    /// Number of addressed layers when this texture is used as a render attachment.
+    target_layers: usize,
     /// Present reuses the display-value view instead of allocating an sRGB view each frame.
     present_view: std::cell::OnceCell<Retained<ProtocolObject<dyn MTLTexture>>>,
     /// Fitted format/type/mip/slice views. A view retains the Metal parent; that parent does
@@ -623,6 +585,85 @@ fn transfer_fits(what: &str, t: &Texture, mip: usize, dims: [usize; 3], row_pitc
     );
     FIRST.call_once(|| tracing::warn!("first refused transfer, called from:\n{}", std::backtrace::Backtrace::force_capture()));
     false
+}
+
+/// The direction of a CPU copy to or from a private texture ([`Metal::stage_texture`]).
+enum Stage<'a> {
+    Upload(&'a [u8]),
+    Read(&'a mut [u8]),
+}
+
+impl Metal {
+    /// Whether `d` is made with private storage (`BAREMETAL_PRIVATE_TARGETS`, #745 C4.1): a 2D
+    /// colour render target at least that wide. Depth and stencil stay shared: their CPU copies
+    /// would need per-plane blit options. The CPU never maps a private texture; its uploads and
+    /// readbacks go through [`Metal::stage_texture`].
+    pub(crate) fn private_target(&self, d: &TextureDesc) -> bool {
+        self.private_targets != 0
+            && d.render_target
+            && d.width >= self.private_targets
+            && matches!(d.dim, TexDim::D2 | TexDim::D2Array)
+            && !d.format.is_depth()
+            && !is_depth(pixel_format(d.format))
+            && d.format.block().0 == 1
+    }
+
+    /// Copies `rows` rows of `row_pitch` bytes between the CPU and the `[w, h]` region at
+    /// `origin` of one mip and slice of private texture `t`, through a shared buffer and a blit on
+    /// a queue of its own, and waits for it. That keeps `replaceRegion`'s order: the copy is done
+    /// when the call returns, before work committed later reads the texture.
+    fn stage_texture(&self, t: &Texture, (mip, slice): (usize, usize), origin: [usize; 2], [w, h]: [usize; 2], row_pitch: usize, stage: Stage<'_>) {
+        let _stage = Timer::counted(Metric::PrivateStage, Metric::PrivateStages);
+        let bytes = row_pitch * h;
+        let queue = self.stage_queue.get_or_init(|| self.dev.newCommandQueue());
+        let Some(queue) = queue else {
+            tracing::warn!("private texture copy skipped: no command queue");
+            return;
+        };
+        let buf = match &stage {
+            Stage::Upload(data) => {
+                let Some(ptr) = NonNull::new(data.as_ptr().cast_mut().cast()) else { return };
+                // SAFETY: `data` holds at least `bytes` bytes (`transfer_fits`); Metal copies them.
+                unsafe { self.dev.newBufferWithBytes_length_options(ptr, bytes.min(data.len()), MTLResourceOptions::StorageModeShared) }
+            }
+            Stage::Read(_) => self.dev.newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared),
+        };
+        let (Some(buf), Some(cb)) = (buf, queue.commandBuffer()) else {
+            tracing::warn!(bytes, "private texture copy skipped: no staging buffer or command buffer");
+            return;
+        };
+        let Some(blit) = cb.blitCommandEncoder() else {
+            tracing::warn!("private texture copy skipped: no blit encoder");
+            return;
+        };
+        let at = MTLOrigin { x: origin[0], y: origin[1], z: 0 };
+        let region = MTLSize { width: w, height: h, depth: 1 };
+        // SAFETY: the buffer holds `h` rows of `row_pitch` bytes, and `transfer_fits` checked that
+        // the region lies inside the mip and that `row_pitch` covers a row of the format.
+        unsafe {
+            match stage {
+                Stage::Upload(_) => blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                    &buf, 0, row_pitch, bytes, region, &t.tex, slice, mip, at,
+                ),
+                Stage::Read(_) => blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                    &t.tex, slice, mip, at, region, &buf, 0, row_pitch, bytes,
+                ),
+            }
+        }
+        blit.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        if cb.status() != MTLCommandBufferStatus::Completed {
+            tracing::warn!(status = ?cb.status(), "private texture copy failed");
+            return;
+        }
+        if let Stage::Read(out) = stage {
+            let n = bytes.min(out.len());
+            // SAFETY: a completed shared buffer of `bytes` bytes.
+            let src = unsafe { std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u8>(), n) };
+            out[..n].copy_from_slice(src);
+        }
+    }
 }
 
 impl Texture {
@@ -755,6 +796,17 @@ fn pixel_format(f: Format) -> MTLPixelFormat {
         Format::R8Snorm => MTLPixelFormat::R8Snorm,
         Format::Rgb10a2Uint => MTLPixelFormat::RGB10A2Uint,
         Format::X32Stencil8 => MTLPixelFormat::X32_Stencil8,
+        Format::Rgba32Sint => MTLPixelFormat::RGBA32Sint,
+        Format::Rgba16Sint => MTLPixelFormat::RGBA16Sint,
+        Format::Rg32Sint => MTLPixelFormat::RG32Sint,
+        Format::Rgba8Sint => MTLPixelFormat::RGBA8Sint,
+        Format::Rg16Sint => MTLPixelFormat::RG16Sint,
+        Format::R32Sint => MTLPixelFormat::R32Sint,
+        Format::Rg8Sint => MTLPixelFormat::RG8Sint,
+        Format::R16Sint => MTLPixelFormat::R16Sint,
+        Format::R8Sint => MTLPixelFormat::R8Sint,
+        Format::Bc4Snorm => MTLPixelFormat::BC4_RSnorm,
+        Format::Bc5Snorm => MTLPixelFormat::BC5_RGSnorm,
     }
 }
 
@@ -865,6 +917,24 @@ fn stencil_face(f: &StencilFace, s: &StencilState) -> Retained<MTLStencilDescrip
     d
 }
 
+pub(crate) type DepthState = Retained<ProtocolObject<dyn MTLDepthStencilState>>;
+
+#[cfg(test)]
+std::thread_local! {
+    /// Tests: Metal makes no depth-stencil state on this thread (`new_depth_state`).
+    static REFUSE_DEPTH_STATE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A depth-stencil state of `desc`, or `None` when Metal makes none (it may return nil; when
+/// is not documented).
+pub(crate) fn new_depth_state(dev: &ProtocolObject<dyn MTLDevice>, desc: &MTLDepthStencilDescriptor) -> Option<DepthState> {
+    #[cfg(test)]
+    if REFUSE_DEPTH_STATE.with(Cell::get) {
+        return None;
+    }
+    dev.newDepthStencilStateWithDescriptor(desc)
+}
+
 fn address(a: Address) -> MTLSamplerAddressMode {
     match a {
         Address::Wrap => MTLSamplerAddressMode::Repeat,
@@ -908,6 +978,22 @@ fn dynamic_sampler_descriptor(d: &SamplerDesc) -> Retained<MTLSamplerDescriptor>
     // Heap entries store resource IDs, which exist only for argument-buffer samplers.
     sd.setSupportArgumentBuffers(true);
     sd
+}
+
+fn set_sampler_reduction(sd: &MTLSamplerDescriptor, d: &SamplerDesc) {
+    use objc2_foundation::NSObjectProtocol;
+    let mode = match d.reduction {
+        SamplerReduction::WeightedAverage => return,
+        SamplerReduction::Minimum => MTLSamplerReductionMode::Minimum,
+        SamplerReduction::Maximum => MTLSamplerReductionMode::Maximum,
+    };
+    // Metal ignores reduction unless all three filters are linear. Keep the title's
+    // filter choices for mixed modes, which need a separate shader implementation.
+    if d.min == Filter::Linear && d.mag == Filter::Linear && d.mip == Filter::Linear
+        && sd.respondsToSelector(objc2::sel!(setReductionMode:))
+    {
+        sd.setReductionMode(mode);
+    }
 }
 
 /// A sampler for a static sampler's `D3D12_STATIC_SAMPLER_DESC` words up to `MaxLOD` (filter,
@@ -1057,6 +1143,31 @@ fn size(a: [usize; 3]) -> MTLSize {
         height: a[1],
         depth: a[2],
     }
+}
+
+/// The texture a read-only typed view at `offset` of a buffer of `buf_len` bytes shares with
+/// the views near it (`BAREMETAL_TEXBUF_WINDOW=1`): `(start, skip, width)`, where `start` is the
+/// view's window of 256 elements (a multiple of `align`), `skip` its first element in the
+/// texture (at most 255, what the entry's metadata holds) and `width` a power of two of at least
+/// a window that holds the whole view. `None` when no such texture fits (the view starts inside
+/// an element, or the buffer ends first): the exact texture then. Ring-allocated views start
+/// somewhere new every frame, so an exact texture each is ~2,300 new Metal objects a frame.
+/// Guess (#23; docs/switches/BAREMETAL_TEXBUF_WINDOW.md): a typed load past the view's end but inside
+/// the shared texture, and a `getDimensions` the translator kept, see the wider texture.
+fn texbuf_window(offset: usize, elems: usize, elem_bytes: usize, align: usize, buf_len: usize) -> Option<(usize, usize, usize)> {
+    let window = 256 * elem_bytes / align * align;
+    if window == 0 {
+        return None;
+    }
+    let start = offset / window * window;
+    let skip_bytes = offset - start;
+    if !skip_bytes.is_multiple_of(elem_bytes) {
+        return None;
+    }
+    let skip = skip_bytes / elem_bytes;
+    let need = skip + elems;
+    let width = need.next_power_of_two().max(window / elem_bytes).min(buf_len.saturating_sub(start) / elem_bytes).min(1 << 26);
+    (skip <= 255 && width >= need).then_some((start, skip, width))
 }
 
 /// Typed buffer views that start inside their texture buffer's alignment, by format, byte past
@@ -1273,6 +1384,7 @@ impl Metal {
             set,
             in_set: RefCell::default(),
             dirty: Cell::new(false),
+            published: Cell::new(false),
             views_dirty: Cell::new(false),
             retired: RefCell::default(),
             retired_views: RefCell::default(),
@@ -1353,6 +1465,7 @@ impl Metal {
         attach: impl FnOnce(&ProtocolObject<dyn MTLResidencySet>),
     ) {
         let _heap_sets = Timer::new(Metric::HeapSets);
+        heap.published.set(true);
         if let Some(set) = &heap.set {
             if heap.dirty.get() {
                 heap.commit_set(self);
@@ -1780,7 +1893,7 @@ impl ResourceBackend for Metal {
         let words = [gpu, 0, u64::from(size)];
         if let Some(dense) = heap.dense.as_ref().filter(|_| heap.fast_buffers) {
             assert!(index < heap.count);
-            let mut dense = dense.borrow_mut();
+            let dense = dense.borrow_mut();
             let same = dense.is_raw(index, id);
             // SAFETY: the slot is in bounds; the title excludes descriptor writes during use.
             let p = unsafe { heap.buf().contents().as_ptr().cast::<[u64; 3]>().add(index) };
@@ -1796,32 +1909,7 @@ impl ResourceBackend for Metal {
                 if heap.trace_mirrors { frame_time::count(Metric::BufferFast, 1); }
                 return;
             }
-            // A fresh or different slot: an index and an increment when the heap already holds
-            // the buffer (the pool of every view into it); the Metal object is retained only the
-            // first time. Counts still describe every slot, and commit_set reconciles from them.
-            let made = Cell::new(false);
-            let change = dense.set(index, Some(id), || { made.set(true); allocation.retain() }, None);
-            heap.typed_views.set(dense.typed());
-            let retired_views = dense.retired_views();
-            let full = dense.retired() + retired_views > RETIRED_OBJECTS;
-            drop(dense);
-            heap.note_entry(index, false, change.added || change.retired);
-            if heap.trace_mirrors && !made.get() { frame_time::count(Metric::BufferRetained, 1); }
-            if heap.set.is_some() {
-                if change.added || change.retired {
-                    heap.dirty.set(true);
-                }
-                if retired_views > 0 {
-                    heap.views_dirty.set(true);
-                }
-                if (change.retired || retired_views > 0) && full {
-                    if heap.dirty.get() {
-                        heap.commit_set(self);
-                    } else {
-                        heap.flush_retired_views(self);
-                    }
-                }
-            }
+            self.bind_dense_buffer(heap, index, allocation, id, dense);
             return;
         }
         if heap.fast_buffers {
@@ -1861,6 +1949,10 @@ impl ResourceBackend for Metal {
         } else { Rc::new((allocation.retain(), None)) };
         // IRDescriptorTableSetBuffer(entry, gpu, metadata = size & 0xffffffff).
         self.heap_entry(heap, index, words, Some(keep), kind, true);
+    }
+
+    fn write_buffer_batch(&self, heap: &Heap, entries: &[BufferEntry<Rc<Buffer>>]) {
+        self.write_raw_batch(heap, entries);
     }
 
     fn write_typed_buffer(
@@ -1914,6 +2006,10 @@ impl ResourceBackend for Metal {
             self.write_buffer(heap, index, buffer, title, size);
             return false;
         }
+        let (start, skip, width) = match self.texbuf_window && !writable {
+            true => texbuf_window(offset, elems, elem_bytes, align, buffer.buf.length()).unwrap_or((start, skip, width)),
+            false => (start, skip, width),
+        };
         // Keyed by the texture's own start: views that share a unit and a width share a texture.
         let key = (start, width, pf.0, writable);
         let mut views = buffer.views.borrow_mut();
@@ -1921,6 +2017,7 @@ impl ResourceBackend for Metal {
             frame_time::count(Metric::TexbufCached, 1);
             tex.clone()
         } else {
+            let _texbuf = Timer::new(Metric::Texbuf);
             let td = MTLTextureDescriptor::new();
             td.setTextureType(MTLTextureType::TypeTextureBuffer);
             td.setPixelFormat(pf);
@@ -1970,9 +2067,16 @@ impl ResourceBackend for Metal {
         debug_assert_eq!(heap.kind, HeapKind::Resource);
         let id = resource_id(t.tex.gpuResourceID());
         let can_write = t.tex.usage().contains(MTLTextureUsage::ShaderWrite);
-        let keep: Res = ProtocolObject::from_ref(&*t.tex).retain();
+        // A texture over a buffer (title memory, `create_texture_over_memory`) is that buffer's
+        // memory: the buffer is what the heap keeps resident, as for a typed buffer view. The
+        // texture itself reports the whole buffer as its size, so one per target in the set
+        // counted each pool again (#500).
+        let keep = match t.tex.buffer() {
+            Some(b) => (ProtocolObject::from_retained(b), Some(t.tex.clone())),
+            None => (ProtocolObject::from_ref(&*t.tex).retain(), None),
+        };
         // IRDescriptorTableSetTexture(entry, tex, minLODClamp, metadata = 0).
-        self.heap_entry(heap, index, [0, id, min_lod.to_bits() as u64], Some(Rc::new((keep, None))), Metric::MirrorImage, can_write);
+        self.heap_entry(heap, index, [0, id, min_lod.to_bits() as u64], Some(Rc::new(keep)), Metric::MirrorImage, can_write);
     }
 
     fn write_sampler(&self, heap: &Heap, index: usize, s: &Sampler, lod_bias: f32) {
@@ -2035,6 +2139,10 @@ impl ResourceBackend for Metal {
     }
 
     fn texture_bytes(&self, t: &Texture) -> u64 {
+        // A texture over a buffer owns no memory of its own (Metal reports the buffer's size).
+        if t.tex.buffer().is_some() {
+            return 0;
+        }
         MTLResource::allocatedSize(&*t.tex) as u64
     }
 
@@ -2073,12 +2181,12 @@ impl ResourceBackend for Metal {
             usage |= MTLTextureUsage::RenderTarget;
         }
         td.setUsage(usage);
-        td.setStorageMode(MTLStorageMode::Shared);
+        td.setStorageMode(if self.private_target(d) { MTLStorageMode::Private } else { MTLStorageMode::Shared });
         let tex = self
             .dev
             .newTextureWithDescriptor(&td)
             .ok_or("newTextureWithDescriptor failed")?;
-        Ok(Texture { tex, format: d.format, present_view: Default::default(), views: Default::default() })
+        Ok(Texture { tex, format: d.format, target_layers: 1, present_view: Default::default(), views: Default::default() })
     }
 
     fn create_texture_view(&self, t: &Texture, v: &ViewDesc) -> Result<Texture, String> {
@@ -2241,7 +2349,20 @@ impl ResourceBackend for Metal {
             views.insert(key, tex.clone());
             tex
         };
-        Ok(Texture { tex, format: title_format, present_view: Default::default(), views: Default::default() })
+        Ok(Texture { tex, format: title_format, target_layers: 1, present_view: Default::default(), views: Default::default() })
+    }
+
+    fn is_texture_view_of(&self, view: &Texture, texture: &Texture) -> bool {
+        view.tex.parentTexture().is_some_and(|parent| Retained::as_ptr(&parent) == Retained::as_ptr(&texture.tex))
+    }
+
+    fn create_layered_target_view(&self, t: &Texture, v: &ViewDesc) -> Result<Texture, String> {
+        let mut view = self.create_texture_view(t, v)?;
+        if view.tex.textureType() != MTLTextureType::Type2DArray || view.tex.arrayLength() != v.slices.1 {
+            return Err("layered attachment does not cover the requested 2D array slices".into());
+        }
+        view.target_layers = v.slices.1;
+        Ok(view)
     }
 
     fn create_texture_over_memory(
@@ -2265,13 +2386,16 @@ impl ResourceBackend for Metal {
         if d.unordered_access {
             usage |= MTLTextureUsage::ShaderWrite;
         }
+        if d.render_target {
+            usage |= MTLTextureUsage::RenderTarget;
+        }
         td.setUsage(usage);
         let offset = title as usize - buffer.base as usize;
         let tex = buffer
             .buf
             .newTextureWithDescriptor_offset_bytesPerRow(&td, offset, row_pitch)
             .ok_or("buffer-backed texture refused (offset, pitch or format)")?;
-        Ok(Texture { tex, format: d.format, present_view: Default::default(), views: Default::default() })
+        Ok(Texture { tex, format: d.format, target_layers: 1, present_view: Default::default(), views: Default::default() })
     }
 
     fn linear_alignment(&self, f: Format) -> usize {
@@ -2296,6 +2420,10 @@ impl ResourceBackend for Metal {
         if !transfer_fits("upload_texture", t, mip, [w, h, d], row_pitch, slice_pitch, data.len()) {
             return;
         }
+        if t.tex.storageMode() == MTLStorageMode::Private {
+            self.stage_texture(t, (mip, slice), [0, 0], [w, h], row_pitch, Stage::Upload(data));
+            return;
+        }
         let region = MTLRegion {
             origin: MTLOrigin { x: 0, y: 0, z: 0 },
             size: size([w, h, d]),
@@ -2318,6 +2446,38 @@ impl ResourceBackend for Metal {
         };
     }
 
+    const UPLOAD_TEXTURE_ROWS: bool = true;
+
+    fn upload_texture_rows(
+        &self, t: &Texture, (mip, slice): (usize, usize),
+        rows: std::ops::Range<usize>, data: &[u8], row_pitch: usize,
+    ) {
+        let width = (t.tex.width() >> mip).max(1);
+        let height = (t.tex.height() >> mip).max(1);
+        let block = t.format.block().0;
+        if rows.is_empty() || rows.end > height || !rows.start.is_multiple_of(block)
+            || (rows.end != height && !rows.end.is_multiple_of(block))
+            || !transfer_fits("upload_texture_rows", t, mip, [width, rows.len(), 1], row_pitch, data.len(), data.len())
+        {
+            return;
+        }
+        if t.tex.storageMode() == MTLStorageMode::Private {
+            self.stage_texture(t, (mip, slice), [0, rows.start], [width, rows.len()], row_pitch, Stage::Upload(data));
+            return;
+        }
+        let region = MTLRegion {
+            origin: MTLOrigin { x: 0, y: rows.start, z: 0 },
+            size: size([width, rows.len(), 1]),
+        };
+        // SAFETY: the validated pitches cover the region, including a final partial BC block.
+        unsafe {
+            t.tex.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                region, mip, slice, NonNull::new(data.as_ptr().cast_mut().cast()).unwrap(),
+                row_pitch, data.len(),
+            )
+        };
+    }
+
     fn read_texture(
         &self,
         t: &Texture,
@@ -2333,6 +2493,10 @@ impl ResourceBackend for Metal {
             (t.tex.depth() >> mip).max(1),
         );
         if !transfer_fits("read_texture", t, mip, [w, h, d], row_pitch, slice_pitch, out.len()) {
+            return;
+        }
+        if t.tex.storageMode() == MTLStorageMode::Private {
+            self.stage_texture(t, (mip, slice), [0, 0], [w, h], row_pitch, Stage::Read(out));
             return;
         }
         let region = MTLRegion {
@@ -2362,6 +2526,12 @@ impl ResourceBackend for Metal {
             return Ok(Sampler(s.clone()));
         }
         let sd = dynamic_sampler_descriptor(d);
+        if baremetal_core::switch_on!(baremetal_core::switches::SAMPLER_REDUCTION)
+            && d.reduction != SamplerReduction::WeightedAverage
+            && self.dev.supportsFamily(MTLGPUFamily::Apple10)
+        {
+            set_sampler_reduction(&sd, d);
+        }
         let s = self
             .dev
             .newSamplerStateWithDescriptor(&sd)
@@ -2391,19 +2561,41 @@ fn render_key(d: &RenderPipelineDesc<'_>) -> [u8; 32] {
     *key.finalize().as_bytes()
 }
 
-/// What a compiler crash is remembered by: the two stages' DXIL (the crash is in compiling them,
-/// whatever the targets and state).
-fn crash_key(d: &RenderPipelineDesc<'_>) -> String {
-    match &d.mesh {
-        Some(m) => mesh_crash_key(d, m),
+fn alpha_to_coverage(d: &RenderPipelineDesc<'_>) -> bool {
+    d.raster.alpha_to_coverage && d.ps.is_some() && !d.color.is_empty()
+}
+
+/// What a compiler crash is remembered by: the stages' DXIL and the converter target their
+/// libraries were made for (#766). Without a converter target the key is the DXIL's alone, as
+/// before, so default runs keep what earlier runs remembered.
+fn crash_key(d: &RenderPipelineDesc<'_>, target: Option<&str>) -> String {
+    if let Some(m) = &d.mesh {
+        return mesh_crash_key(d, m, target);
+    }
+    let target = coverage_crash_target(d, target);
+    match target.as_deref() {
+        Some(t) => crate::disk::key(&[d.vs, d.ps.unwrap_or_default(), t.as_bytes()]),
         None => crate::disk::key(&[d.vs, d.ps.unwrap_or_default()]),
     }
 }
 
 /// [`crash_key`] of one mesh stage: each pass of a split mesh program is compiled, and
 /// remembered, by itself.
-fn mesh_crash_key(d: &RenderPipelineDesc<'_>, m: &MeshPipelineDesc<'_>) -> String {
-    crate::disk::key(&[m.mesh, m.amplification.unwrap_or_default(), d.ps.unwrap_or_default()])
+fn mesh_crash_key(d: &RenderPipelineDesc<'_>, m: &MeshPipelineDesc<'_>, target: Option<&str>) -> String {
+    let target = coverage_crash_target(d, target);
+    match target.as_deref() {
+        Some(t) => crate::disk::key(&[m.mesh, m.amplification.unwrap_or_default(), d.ps.unwrap_or_default(), t.as_bytes()]),
+        None => crate::disk::key(&[m.mesh, m.amplification.unwrap_or_default(), d.ps.unwrap_or_default()]),
+    }
+}
+
+/// A crash compiling the coverage variant must not suppress the existing pipeline.
+fn coverage_crash_target<'a>(d: &RenderPipelineDesc<'_>, target: Option<&'a str>) -> Option<std::borrow::Cow<'a, str>> {
+    if alpha_to_coverage(d) {
+        Some(format!("alpha-to-coverage/{}", target.unwrap_or_default()).into())
+    } else {
+        target.map(Into::into)
+    }
 }
 
 impl GraphicsBackend for Metal {
@@ -2431,6 +2623,25 @@ impl GraphicsBackend for Metal {
 
     fn render_pipeline_targetless(&self, p: &RenderPipeline) -> bool {
         p.targetless
+    }
+
+    fn same_attachment(&self, a: &Texture, b: &Texture) -> bool {
+        if a.target_layers != b.target_layers {
+            return false;
+        }
+        if Retained::as_ptr(&a.tex) == Retained::as_ptr(&b.tex) {
+            return true;
+        }
+        let (Some(pa), Some(pb)) = (a.tex.parentTexture(), b.tex.parentTexture()) else {
+            return false;
+        };
+        Retained::as_ptr(&pa) == Retained::as_ptr(&pb)
+            && a.tex.pixelFormat() == b.tex.pixelFormat()
+            && a.tex.textureType() == b.tex.textureType()
+            && a.tex.parentRelativeLevel() == b.tex.parentRelativeLevel()
+            && a.tex.parentRelativeSlice() == b.tex.parentRelativeSlice()
+            && a.tex.mipmapLevelCount() == b.tex.mipmapLevelCount()
+            && a.tex.arrayLength() == b.tex.arrayLength()
     }
 
     fn name_render_pipeline(&self, p: &RenderPipeline, name: &str) {
@@ -2502,7 +2713,14 @@ impl GraphicsBackend for Metal {
             }
             Order::new(&self.dev, fence_on_barrier)
         });
+        // An unordered queue's order event is raised only after held refused fills (below), which
+        // its next command buffer must follow (#478); until then the count is 0, no wait.
+        if !set_on_queue && queue.3.get() > 0 {
+            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
+        }
         let order = order.as_ref();
+        let isolate_clear_blit = set_on_queue && fence_on_barrier
+            && baremetal_core::switch_on!(baremetal_core::switches::FENCE_CLEAR_BLIT_WAVES);
         // A pass that cannot be encoded must not take the submission's fence signals and
         // bottom-of-pipe value writes with it: the title's compute queues wait for those writes,
         // and a lost one is `Unsignaled CrossQueueBarrier` (the title then dies). The failing pass
@@ -2516,9 +2734,9 @@ impl GraphicsBackend for Metal {
         // order — after the submission's earlier passes, before its fence signals — and a queue
         // waiting on the fence or polling the memory value must see it there. Paying it on the
         // CPU at submit time instead lets a waiting queue go on before this command buffer's
-        // earlier GPU passes have run. A blit fill always encodes (it needs no attachments or
-        // pipeline), so the re-encode cannot fail; copies are not re-encoded (a copy may have
-        // partly run, and its source may have changed since — see `Owed::of`).
+        // earlier GPU passes have run; a re-encode refused for want of a blit encoder is held for
+        // the completion handler (below, #478). Copies are not re-encoded (a copy may have partly
+        // run, and its source may have changed since — see `Owed::of`).
         let mut refused_fills: Vec<BlitOp<'_, Metal>> = Vec::new();
         fn take_fills<'a>(ops: &[BlitOp<'a, Metal>]) -> Vec<BlitOp<'a, Metal>> {
             ops.iter()
@@ -2549,24 +2767,66 @@ impl GraphicsBackend for Metal {
         };
         let mut first = 0;
         let mut wave_has_render = false;
+        let fold_clears = self.fold_render_clears && per == 0 && !fence_on_barrier
+            && order.is_none_or(|o| o.single.is_some());
+        let mut first_unfolded_pass = 0;
+        // BAREMETAL_SIDE_QUEUE (#745 C5.1): not for a submission in pieces or a timed one.
+        let side_on = !self.side_programs.is_empty() && pieces.is_none() && self.samples.borrow().is_none();
+        // The second queue's `done` value the command buffer must wait for at the next barrier.
+        let mut side_wait: Option<u64> = None;
+        let mut side_moved = false;
         for (n, pass) in work.passes.iter().enumerate() {
+            if n < first_unfolded_pass {
+                continue;
+            }
             // D3D12 keeps draws to the same render target in order without a barrier, so
             // consecutive render passes never share an unchained wave under FENCE_ON_BARRIER=1.
-            let barrier_before = match pass {
+            let isolated = isolate_clear_blit && isolates_clear_blit_wave(pass);
+            let barrier_before = isolated || match pass {
                 Pass::Compute(d) => d.first().is_some_and(|x| x.barrier_before),
                 Pass::Render(rp) => rp.barrier_before || wave_has_render,
-                Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) => true,
+                Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) => true,
             };
+            if barrier_before
+                && let Some(value) = side_wait.take()
+                && let Some(done) = self.side_done(queue)
+            {
+                cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*done), value);
+            }
             if let Some(o) = order
                 && barrier_before
             {
                 o.barrier();
                 wave_has_render = false;
             }
+            // A compute pass that the next pass does not wait for (no barrier between them, in the
+            // title's order) may run beside it, on a second queue, until the next barrier.
+            let next_in_wave = || match work.passes.get(n + 1) {
+                Some(Pass::Compute(d)) => !d.first().is_some_and(|x| x.barrier_before),
+                Some(Pass::Render(rp)) => !rp.barrier_before && !wave_has_render,
+                _ => false,
+            };
             let encoded = match pass {
+                Pass::Compute(dispatches)
+                    if side_on && next_in_wave() && self.side_program(dispatches) =>
+                {
+                    let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
+                    match self.encode_on_side(queue, &cb, dispatches, set_on_queue) {
+                        Some((value, encoded)) => {
+                            side_wait = Some(value);
+                            side_moved = true;
+                            encoded
+                        }
+                        None => self.encode_compute(&cb, dispatches, set_on_queue, order, &mut attached_heaps),
+                    }
+                }
                 Pass::Compute(dispatches) => {
                     let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
                     self.encode_compute(&cb, dispatches, set_on_queue, order, &mut attached_heaps)
+                }
+                Pass::Upscale(pass) => {
+                    self.encode_upscale(&cb, pass, order);
+                    Ok(())
                 }
                 Pass::Ambient(pass) => {
                     if let Err(error) = self.encode_ambient(&cb, pass, order) {
@@ -2579,7 +2839,16 @@ impl GraphicsBackend for Metal {
                 }
                 Pass::Render(rp) => {
                     let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
-                    self.encode_render(&cb, rp, set_on_queue, order, &mut attached_heaps)
+                    if fold_clears
+                        && rp.draws.is_empty()
+                        && let Some((offset, draw, loads)) = clear_fold::next_draw(&work.passes[n..])
+                        && self.encode_render(&cb, draw, set_on_queue, order, &mut attached_heaps, Some(&loads)).is_ok()
+                    {
+                        first_unfolded_pass = n + offset + 1;
+                        Ok(())
+                    } else {
+                        self.encode_render(&cb, rp, set_on_queue, order, &mut attached_heaps, None)
+                    }
                 }
                 Pass::Blit(ops) => {
                     let _encode = Timer::counted(Metric::EncBlit, Metric::PassesBlit);
@@ -2594,7 +2863,11 @@ impl GraphicsBackend for Metal {
             if encoded.is_ok() && matches!(pass, Pass::Render(_)) {
                 wave_has_render = true;
             }
-            if matches!(pass, Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_)) {
+            if isolated && let Some(order) = order {
+                order.barrier();
+                wave_has_render = false;
+            }
+            if matches!(pass, Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_)) {
                 wave_has_render = false;
             }
             if let Err(e) = encoded {
@@ -2615,13 +2888,22 @@ impl GraphicsBackend for Metal {
                 && n + 1 < work.passes.len()
             {
                 let piece = ((n + 1) / per) as u64;
-                // This piece's refused fills first, then its piece event (#80, GPU order).
-                if !refused_fills.is_empty() {
-                    let _ = self.encode_blit(&cb, &refused_fills, order);
+                // This piece's refused fills first, then its piece event (#80, GPU order); fills
+                // Metal will not re-encode hold it for the piece's completion (#478).
+                let held = !refused_fills.is_empty()
+                    && self.encode_blit(&cb, &refused_fills, order).is_err();
+                let owed = if held {
+                    let owed = Owed::of(Vec::new(), &work.passes[first..=n], 0);
+                    owed.attach_refund(
+                        std::mem::take(&mut refused_fills),
+                        vec![(event.clone(), piece)],
+                    );
+                    owed
+                } else {
                     refused_fills.clear();
-                }
-                cb.encodeSignalEvent_value(ProtocolObject::from_ref(&**event), piece);
-                let owed = Owed::of(vec![(event.clone(), piece)], &work.passes[first..=n], 0);
+                    cb.encodeSignalEvent_value(ProtocolObject::from_ref(&**event), piece);
+                    Owed::of(vec![(event.clone(), piece)], &work.passes[first..=n], 0)
+                };
                 // The trace names what this piece holds, not the whole submission.
                 let tinfo = self.trace_fails.then(|| {
                     let enc = std::mem::take(&mut *self.trace_enc.borrow_mut()).join(" | ");
@@ -2681,24 +2963,39 @@ impl GraphicsBackend for Metal {
                 }
             }
         }
-        if set_on_queue {
-            cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
+        // A pass still on the second queue ends with the submission: before its fills and signals.
+        if let Some(value) = side_wait.take()
+            && let Some(done) = self.side_done(queue)
+        {
+            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*done), value);
         }
         // The refused passes' fills, in the GPU's order: after the passes that ran (the order
-        // fence above orders each encoder after the one before), before this command buffer's
-        // fence signals, which encode after this.
-        if !refused_fills.is_empty() {
-            let _ = self.encode_blit(&cb, &refused_fills, order);
+        // fence above orders each encoder after the one before), before the queue's order event
+        // and the fence signals, which a next command buffer may wait for alone (#478). If Metal
+        // refuses the re-encode, fills and events are held for the completion handler (`Owed`'s
+        // refund), none signalled on the GPU.
+        let held =
+            !refused_fills.is_empty() && self.encode_blit(&cb, &refused_fills, order).is_err();
+        if set_on_queue && !held {
+            cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
         }
         let mut events = Vec::with_capacity(work.signals.len() + 1);
         if set_on_queue {
             events.push((queue.2.clone(), queue.3.get()));
+        } else if held {
+            // An unordered queue: its next command buffer waits for this order event, which the
+            // handler raises after the fills (see the top, #478).
+            let n = queue.3.get() + 1;
+            queue.3.set(n);
+            events.push((queue.2.clone(), n));
         }
         for (f, v) in work.signals {
             match f.encode_signal(&self.dev, *v) {
                 Ok(pairs) => {
                     for (ev, raw) in pairs {
-                        cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*ev), raw);
+                        if !held {
+                            cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*ev), raw);
+                        }
                         events.push((ev, raw));
                     }
                 }
@@ -2713,7 +3010,16 @@ impl GraphicsBackend for Metal {
                 }
             }
         }
-        let owed = std::sync::Arc::new(Owed::of(events, &work.passes[first..], work.signals.len()));
+        let owed = if held {
+            // Only in the refund, so a failed command buffer's recovery writes the fills first;
+            // the refund's payment logs the signals, the recovery's line none.
+            let owed = Owed::of(Vec::new(), &work.passes[first..], 0);
+            owed.attach_refund(std::mem::take(&mut refused_fills), events);
+            owed
+        } else {
+            Owed::of(events, &work.passes[first..], work.signals.len())
+        };
+        let owed = std::sync::Arc::new(owed);
         flights().push_back(Flight { serial, queue: queue_id, since: std::time::Instant::now(), owed: owed.clone() });
         // Diagnostics (`BAREMETAL_TRACE_INDIRECT_GPU`): the group counts of indirect dispatches as
         // the GPU left them, read when the command buffer completes, by pipeline name.
@@ -2748,20 +3054,24 @@ impl GraphicsBackend for Metal {
         // The handler is installed before commit, but latency must start at commit, not before
         // allocating/copying the block. This shared timestamp exists only with tracing enabled.
         let committed = frame_time::enabled().then(|| {
-            std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new())
+            std::sync::Arc::new(std::sync::OnceLock::<frame_time::GpuSubmission>::new())
         });
         let completed_commit = committed.clone();
         let timed = self
             .pass_timing
             .as_ref()
             .and_then(|t| self.samples.borrow_mut().take().map(|s| (t.sink(&self.dev), s)));
+        // A failed command buffer may not have raised its second queue's `go`: the CPU does.
+        let side_go = side_moved
+            .then(|| self.sides.borrow().get(&queue_id).map(|s| (s.go.clone(), s.raised.get())))
+            .flatten();
         let failed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
             let done = unsafe { done.as_ref() };
-            if let Some(started) = completed_commit.as_ref().and_then(|t| t.get()) {
+            if let Some(submission) = completed_commit.as_ref().and_then(|t| t.get()) {
                 frame_time::completed(
-                    started.elapsed(),
+                    submission,
                     done.GPUStartTime(),
                     done.GPUEndTime(),
                     done.kernelStartTime(),
@@ -2813,14 +3123,25 @@ impl GraphicsBackend for Metal {
                     }
                 }
                 owed.recover();
+                if let Some((go, value)) = &side_go {
+                    raise_at_least(go, *value);
+                }
             }
+            // Fills the GPU could not take, then the events behind them, failed or not (#478).
+            owed.completed.store(true, std::sync::atomic::Ordering::Release);
+            owed.pay_refund();
+            notify_completion();
         });
         // SAFETY: the block is retained by Metal until it has run.
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
         let commit = Timer::counted(Metric::Commit, Metric::Cbs);
-        if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
-            let _ = stamp.set(started);
+        if commit.started().is_some() {
+            frame_time::maximum(Metric::AllocMib, self.dev.currentAllocatedSize() as u64 >> 20);
         }
+        if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
+            let _ = stamp.set(frame_time::GpuSubmission::begin(started));
+        }
+        crate::frame_completion::track(&cb);
         crate::metal::residency_timed("cb_commit", None, || cb.commit());
         drop(commit);
         self.committed.set(self.committed.get() + 1);
@@ -2967,16 +3288,23 @@ impl Drop for SubmitPool {
     }
 }
 
-/// An encoder of a [`GraphicsBackend::submit_passes`] pass, ended when it is dropped. Metal aborts
-/// the process when it releases an encoder that was never ended: at the command buffer's next
-/// encoder, or when [`SubmitPool`] drains. A panic while an encoder was open unwound to that abort,
-/// and the panic's own message was lost (#373). With the guard, an early return or a panic ends
-/// the encoder on the way out.
-struct Encoding<E: Message + MTLCommandEncoder>(Retained<E>);
+/// An encoder of a [`GraphicsBackend::submit_passes`] pass or of a present, ended when it is
+/// dropped. Metal aborts the process when it releases an encoder that was never ended: at the
+/// command buffer's next encoder, or when [`SubmitPool`] drains. A panic while an encoder was open
+/// unwound to that abort, and the panic's own message was lost (#373); a present whose pipeline
+/// failed returned to it (#477). With the guard, an early return or a panic ends the encoder on
+/// the way out. End one with [`Encoding::end`], never `endEncoding()` through `Deref`: `drop` would
+/// end it a second time.
+pub(crate) struct Encoding<E: Message + MTLCommandEncoder>(Retained<E>);
 
 impl<E: Message + MTLCommandEncoder> Encoding<E> {
+    /// Guards a newly made encoder.
+    pub(crate) fn new(e: Retained<E>) -> Self {
+        Self(e)
+    }
+
     /// Ends the encoder (in `drop`), before the command buffer's next encoder is made.
-    fn end(self) {}
+    pub(crate) fn end(self) {}
 }
 
 impl<E: Message + MTLCommandEncoder> std::ops::Deref for Encoding<E> {
@@ -3034,7 +3362,7 @@ impl Metal {
             d
         });
         let committed = frame_time::enabled().then(|| {
-            std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new())
+            std::sync::Arc::new(std::sync::OnceLock::<frame_time::GpuSubmission>::new())
         });
         let completed_commit = committed.clone();
         let failed = {
@@ -3043,9 +3371,9 @@ impl Metal {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
             let done = unsafe { done.as_ref() };
-            if let Some(started) = completed_commit.as_ref().and_then(|t| t.get()) {
+            if let Some(submission) = completed_commit.as_ref().and_then(|t| t.get()) {
                 frame_time::completed(
-                    started.elapsed(),
+                    submission,
                     done.GPUStartTime(),
                     done.GPUEndTime(),
                     done.kernelStartTime(),
@@ -3089,14 +3417,19 @@ impl Metal {
             // up first, so an attach that races the completion sees it and pays at once.
             owed.completed.store(true, std::sync::atomic::Ordering::Release);
             owed.pay_refund();
+            notify_completion();
             })
         };
         // SAFETY: the block is retained by Metal until it has run.
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
         let commit = Timer::counted(Metric::Commit, Metric::Cbs);
-        if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
-            let _ = stamp.set(started);
+        if commit.started().is_some() {
+            frame_time::maximum(Metric::AllocMib, self.dev.currentAllocatedSize() as u64 >> 20);
         }
+        if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
+            let _ = stamp.set(frame_time::GpuSubmission::begin(started));
+        }
+        crate::frame_completion::track(cb);
         crate::metal::residency_timed("cb_commit", None, || cb.commit());
         drop(commit);
         self.committed.set(self.committed.get() + 1);
@@ -3106,7 +3439,7 @@ impl Metal {
     /// The pipeline of a compiled state `pso`: what the passes set beside it.
     fn finish_render(&self, d: &RenderPipelineDesc<'_>, pso: RenderState, mesh: Option<MeshDispatch>) -> Result<RenderPipeline, String> {
         let has_stencil = d.depth == Some(Format::D32FloatS8);
-        let depth = (d.depth_test.is_some() || (d.stencil.is_some() && has_stencil)).then(|| {
+        let depth = if d.depth_test.is_some() || (d.stencil.is_some() && has_stencil) {
             let dd = MTLDepthStencilDescriptor::new();
             let (write, cmp) = d.depth_test.unwrap_or((false, Compare::Always));
             dd.setDepthCompareFunction(compare(cmp));
@@ -3115,10 +3448,10 @@ impl Metal {
                 dd.setFrontFaceStencil(Some(&stencil_face(&s.front, &s)));
                 dd.setBackFaceStencil(Some(&stencil_face(&s.back, &s)));
             }
-            self.dev
-                .newDepthStencilStateWithDescriptor(&dd)
-                .expect("depth state")
-        });
+            Some(new_depth_state(&self.dev, &dd).ok_or("Metal made no depth-stencil state for the pipeline")?)
+        } else {
+            None
+        };
         let cull = match d.cull {
             Cull::None => Some(MTLCullMode::None),
             Cull::Front => Some(MTLCullMode::Front),
@@ -3250,11 +3583,12 @@ enum RenderStages<'a, V> {
 
 fn select_render_stages<'a, V>(
     d: &RenderPipelineDesc<'a>,
+    target: Option<&str>,
     crashed: impl Fn(&[u8]) -> bool,
     vertex_stage: impl FnOnce() -> Result<(i32, V), String>,
 ) -> Result<RenderStages<'a, V>, String> {
     let refusal = "Metal's compiler crashed on it on an earlier run";
-    if d.mesh.is_none() && crashed(crash_key(d).as_bytes()) {
+    if d.mesh.is_none() && crashed(crash_key(d, target).as_bytes()) {
         return Err(refusal.into());
     }
     // A mesh producer can also arrive in the vertex slot when its source program exports
@@ -3277,7 +3611,7 @@ fn select_render_stages<'a, V>(
     // Every pass records crashes separately. Check them all before preparing the first one.
     if std::iter::once(mesh.mesh)
         .chain(mesh.more.iter().map(Vec::as_slice))
-        .any(|pass| crashed(mesh_crash_key(d, &MeshPipelineDesc { mesh: pass, ..mesh }).as_bytes()))
+        .any(|pass| crashed(mesh_crash_key(d, &MeshPipelineDesc { mesh: pass, ..mesh }, target).as_bytes()))
     {
         return Err(refusal.into());
     }
@@ -3315,7 +3649,7 @@ impl crate::metal::Compiler {
 
     /// Both described and guessed mesh stages use the reflected mesh path on this thread.
     pub(crate) fn render(&self, d: &RenderPipelineDesc<'_>) -> Result<(RenderState, Option<MeshDispatch>), String> {
-        let stages = select_render_stages(d, crate::disk::crashed, || self.stage_function(d.vs, d.vs_layout, false))?;
+        let stages = select_render_stages(d, self.msc.target_key(), crate::disk::crashed, || self.stage_function(d.vs, d.vs_layout, false))?;
         let (pso, mesh) = match stages {
             RenderStages::Mesh(ms) => {
                 let (pso, mut dispatch) = self.mesh_pipeline(d, &ms)?;
@@ -3350,6 +3684,7 @@ impl crate::metal::Compiler {
         let pd = MTLRenderPipelineDescriptor::new();
         pd.setVertexFunction(Some(vf));
         pd.setFragmentFunction(ff);
+        pd.setAlphaToCoverageEnabled(alpha_to_coverage(d));
         // The converter's stage-in function takes its inputs at attribute indices from
         // `kIRStageInAttributeStartIndex`, in input-signature order; buffers from `kIRVertexBufferBindPoint`.
         let vd = MTLVertexDescriptor::new();
@@ -3389,7 +3724,7 @@ impl crate::metal::Compiler {
         if d.color.is_empty() && d.depth.is_none() {
             pd.setRasterSampleCount(targetless_samples(&self.dev));
         }
-        let crash_key = crash_key(d);
+        let crash_key = crash_key(d, self.msc.target_key());
         let pso = match &self.archive {
             Some(a) => a.render(&self.dev, &pd, &crash_key),
             None => crate::archive::compile_render(&self.dev, &pd, &crash_key, None),
@@ -3415,7 +3750,8 @@ pub(crate) struct Owed {
     /// What is paid once the GPU has run this command buffer's passes, failed or not (#80, #10):
     /// the fills of later passes a piece boundary stopped from ever being encoded, then the
     /// events the submission's last piece would have raised (its fence signals and queue order
-    /// event). On the console they ran after this command buffer's passes; paying them in the
+    /// event); or refused passes' fills Metal would not re-encode, then the events held behind
+    /// them (#478). On the console they ran after this command buffer's passes; paying them in the
     /// completion handler keeps that order, where paying at submit time would let a waiter go on
     /// first. Attached after the commit (the failure is known when the next piece fails to
     /// start), hence the mutex; an attach after the completion pays what is there at once, which
@@ -3535,7 +3871,7 @@ impl Owed {
         static WARNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
             tracing::warn!(
-                "metal: paid {} value writes and {} signals of passes a piece boundary stopped from encoding, after the GPU's earlier passes",
+                "metal: paid {} value writes and {} signals the GPU could not take (a piece boundary or a refused re-encode), after its earlier passes",
                 refund.fills.len(),
                 refund.events.len()
             );
@@ -3659,6 +3995,19 @@ pub(crate) fn work_done(mark: u64) -> bool {
     flights().iter().all(|f| f.serial >= mark)
 }
 
+/// The host may subscribe to command-buffer completion to drive fence publication.
+static COMPLETION_WAKE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+pub fn set_completion_wake(wake: fn()) {
+    let _ = COMPLETION_WAKE.set(wake);
+}
+
+fn notify_completion() {
+    if let Some(wake) = COMPLETION_WAKE.get() {
+        wake();
+    }
+}
+
 /// Metal reported on command buffer `serial` of `queue` (completed, or `failed`).
 fn landed(serial: u64, queue: usize, failed: bool) {
     flights().retain(|f| f.serial != serial);
@@ -3742,6 +4091,113 @@ unsafe impl Send for TrackedEvents {}
 static EVENTS: std::sync::Mutex<TrackedEvents> = std::sync::Mutex::new(TrackedEvents(Vec::new()));
 
 /// Remembers `event` for [`stop_gpu`] and returns it.
+/// The second queue of one title queue (`BAREMETAL_SIDE_QUEUE`, #745 C5.1). The first queue's
+/// command buffer raises `go` where a moved compute pass would have started; the second queue's
+/// command buffer waits for it, runs the pass, and raises `done`, which the first waits for at the
+/// next barrier. One per first queue: a second queue shared by two could hold one queue's pass
+/// behind another's `go` while that queue waits for the first, through the title's fences.
+pub(crate) struct Side {
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    go: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    done: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    /// The last value given to `go` and `done` (they rise together, one per moved pass).
+    raised: Cell<u64>,
+    /// Whether the pool's residency set is on the second queue too.
+    pool: Cell<bool>,
+}
+
+/// Raises `event` to at least `value` from the CPU: the GPU will not, because the command buffer
+/// that should have failed.
+fn raise_at_least(event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
+    if event.signaledValue() < value {
+        event.setSignaledValue(value);
+    }
+}
+
+impl Metal {
+    /// Whether every dispatch of `dispatches` runs a program `BAREMETAL_SIDE_QUEUE` names.
+    fn side_program(&self, dispatches: &[crate::backend::Dispatch<'_, Metal>]) -> bool {
+        if self.side_programs.is_empty() || dispatches.is_empty() {
+            return false;
+        }
+        let names = self.pipe_names.borrow();
+        dispatches.iter().all(|d| {
+            let key = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
+            names.get(&key).is_some_and(|name| {
+                let name = name.to_ascii_lowercase();
+                self.side_programs.iter().any(|h| name.contains(h.as_str()))
+            })
+        })
+    }
+
+    /// Encodes compute pass `dispatches` on the second queue of `queue` after `cb`'s work so far,
+    /// and returns the `done` value `cb` must wait for before its next barrier; `None` (nothing
+    /// encoded or committed anywhere) when the second queue cannot take it.
+    fn encode_on_side(
+        &self,
+        queue: &Queue,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        dispatches: &[crate::backend::Dispatch<'_, Metal>],
+        set_on_queue: bool,
+    ) -> Option<(u64, Result<(), String>)> {
+        let key = Retained::as_ptr(&queue.0) as *const u8 as usize;
+        let mut sides = self.sides.borrow_mut();
+        let side = match sides.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => e.insert(Side {
+                queue: self.dev.newCommandQueue()?,
+                go: track_event(self.dev.newSharedEvent()?),
+                done: track_event(self.dev.newSharedEvent()?),
+                raised: Cell::new(0),
+                pool: Cell::new(false),
+            }),
+        };
+        // The pool's set is on the first queue (the encoders then name no title buffer): the
+        // second needs it too.
+        if set_on_queue && self.pool_sets && !side.pool.get() {
+            let pool = self.pool_set.borrow();
+            let set = pool.as_ref()?;
+            side.queue.addResidencySet(set);
+            side.pool.set(true);
+        }
+        let scb = side.queue.commandBuffer()?;
+        let value = side.raised.get() + 1;
+        cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*side.go), value);
+        scb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*side.go), value);
+        let mut heaps = Vec::new();
+        let encoded = self.encode_compute(&scb, dispatches, set_on_queue, None, &mut heaps);
+        // Raised even when the pass was refused: `go` is already encoded on the first queue.
+        scb.encodeSignalEvent_value(ProtocolObject::from_ref(&*side.done), value);
+        side.raised.set(value);
+        let done = side.done.clone();
+        let handler = block2::RcBlock::new(move |b: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            // SAFETY: Metal passes the command buffer that completed.
+            let b = unsafe { b.as_ref() };
+            if let Some(e) = b.error() {
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+                    eprintln!("metal: second-queue command buffer failed: {e:?} ({})", e.localizedDescription());
+                }
+                // The first queue waits for `done` at its next barrier.
+                raise_at_least(&done, value);
+            }
+        });
+        // SAFETY: the block is retained by Metal until it has run.
+        unsafe { scb.addCompletedHandler(&*handler as *const _ as *mut _) };
+        scb.commit();
+        self.side_moves.set(self.side_moves.get() + 1);
+        frame_time::count(Metric::SidePasses, 1);
+        Some((value, encoded))
+    }
+
+    /// `queue`'s second queue's `done` event (`encode_on_side`).
+    fn side_done(&self, queue: &Queue) -> Option<Retained<ProtocolObject<dyn MTLSharedEvent>>> {
+        let key = Retained::as_ptr(&queue.0) as *const u8 as usize;
+        self.sides.borrow().get(&key).map(|s| s.done.clone())
+    }
+
+}
+
 pub(crate) fn track_event(
     event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
 ) -> Retained<ProtocolObject<dyn MTLSharedEvent>> {
@@ -4054,6 +4510,14 @@ fn cap_label_str(mut s: String) -> String {
     s
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// Tests: which of this thread's next blit passes are refused, as when the command buffer
+    /// gives no blit encoder: bit 0 the next, bit 1 the one after, and so on (a refused pass's
+    /// fills re-encoded count as a blit pass).
+    static REFUSE_BLITS: Cell<u64> = const { Cell::new(0) };
+}
+
 impl Metal {
     /// A pipeline's name (`name_pipeline`), or its address.
     fn pipe_name(&self, k: usize) -> String {
@@ -4103,6 +4567,19 @@ impl Metal {
         if !ops.iter().any(nonzero) {
             return Ok(());
         }
+        #[cfg(test)]
+        if REFUSE_BLITS.with(|r| r.replace(r.get() >> 1) & 1 != 0) {
+            return Err("no blit encoder (test)".to_string());
+        }
+        // Each plane's two copies run in order in this encoder. One buffer covers
+        // every plane and mip in the pass. The command buffer retains it in flight.
+        let depth_scratch = ops.iter().filter(|op| nonzero(op)).filter_map(|op| match op {
+            BlitOp::CopyDepthPlane { size, row_pitch, .. } => Some(row_pitch.saturating_mul(size[1])),
+            _ => None,
+        }).max().map(|len| {
+            self.dev.newBufferWithLength_options(len.max(256), MTLResourceOptions::StorageModePrivate)
+                .ok_or("no scratch buffer for a depth twin copy")
+        }).transpose()?;
         let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
             let n = ops.iter().filter(|o| nonzero(o)).count();
             s.blit(crate::pass_timing::key("blit", "ops", n, &[]))
@@ -4283,61 +4760,44 @@ impl Metal {
                         )
                     };
                 }
-                BlitOp::CopyDepthPlane { texture, stencil, to_texture, buffer, size: sz, row_pitch } => {
+                BlitOp::CopyDepthPlane { texture, color, mip, stencil, to_texture, size: sz, row_pitch } => {
                     let format = texture.tex.pixelFormat();
-                    let combined = format == MTLPixelFormat::Depth32Float_Stencil8;
-                    let texel = match (format, *stencil) {
-                        (MTLPixelFormat::Depth32Float_Stencil8, true) => 1,
-                        (MTLPixelFormat::Depth32Float_Stencil8 | MTLPixelFormat::Depth32Float, false) => 4,
-                        (MTLPixelFormat::Depth16Unorm, false) => 2,
+                    let (color_format, texel, options) = match (format, *stencil) {
+                        (MTLPixelFormat::Depth32Float_Stencil8, true) =>
+                            (MTLPixelFormat::R8Uint, 1, MTLBlitOption::StencilFromDepthStencil),
+                        (MTLPixelFormat::Depth32Float_Stencil8, false) =>
+                            (MTLPixelFormat::R32Float, 4, MTLBlitOption::DepthFromDepthStencil),
+                        (MTLPixelFormat::Depth32Float, false) =>
+                            (MTLPixelFormat::R32Float, 4, MTLBlitOption::None),
+                        (MTLPixelFormat::Depth16Unorm, false) =>
+                            (MTLPixelFormat::R16Unorm, 2, MTLBlitOption::None),
                         _ => continue,
                     };
-                    let at = off(buffer.0, buffer.1);
-                    if sz[0] > texture.tex.width()
-                        || sz[1] > texture.tex.height()
+                    let region = [sz[0], sz[1], 1];
+                    if color.tex.pixelFormat() != color_format
+                        || !fits_region(&texture.tex, *mip, 0, [0; 3], region)
+                        || !fits_region(&color.tex, *mip, 0, [0; 3], region)
                         || *row_pitch < sz[0] * texel
                         || *row_pitch % texel != 0
-                        || at % 4 != 0
-                        || at.saturating_add(row_pitch * sz[1]) > buffer.0.buf.length()
                     {
                         continue;
                     }
-                    let options = match (combined, *stencil) {
-                        (false, _) => MTLBlitOption::None,
-                        (true, false) => MTLBlitOption::DepthFromDepthStencil,
-                        (true, true) => MTLBlitOption::StencilFromDepthStencil,
+                    let scratch = depth_scratch.as_ref().expect("scratch for non-empty depth copy");
+                    let bytes = row_pitch * sz[1];
+                    let (src, src_options, dst, dst_options) = if *to_texture {
+                        (&color.tex, MTLBlitOption::None, &texture.tex, options)
+                    } else {
+                        (&texture.tex, options, &color.tex, MTLBlitOption::None)
                     };
-                    let whole = size([sz[0], sz[1], 1]);
-                    // SAFETY: the region lies in level 0 of the texture and the rows in the buffer
-                    // (checked above); the options name the plane of a combined format.
+                    let whole = size(region);
+                    // SAFETY: both mip regions are in bounds, and scratch holds the packed plane.
                     unsafe {
-                        if *to_texture {
-                            e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
-                                &buffer.0.buf,
-                                at,
-                                *row_pitch,
-                                row_pitch * sz[1],
-                                whole,
-                                &texture.tex,
-                                0,
-                                0,
-                                origin([0, 0, 0]),
-                                options,
-                            )
-                        } else {
-                            e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
-                                &texture.tex,
-                                0,
-                                0,
-                                origin([0, 0, 0]),
-                                whole,
-                                &buffer.0.buf,
-                                at,
-                                *row_pitch,
-                                row_pitch * sz[1],
-                                options,
-                            )
-                        }
+                        e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
+                            src, 0, *mip, origin([0; 3]), whole, scratch, 0, *row_pitch, bytes, src_options,
+                        );
+                        e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
+                            scratch, 0, *row_pitch, bytes, whole, dst, 0, *mip, origin([0; 3]), dst_options,
+                        );
                     };
                 }
                 BlitOp::CopyBufferToTexture {
@@ -4887,26 +5347,7 @@ impl Metal {
         } else {
             MTLDispatchType::Serial
         };
-        let runs = |d: &crate::backend::Dispatch<'_, Metal>| {
-            d.indirect.is_some() || !d.groups.contains(&0)
-        };
-        let mut active: Vec<(&crate::backend::Dispatch<'_, Metal>, bool)> = Vec::with_capacity(dispatches.len());
-        let mut carry_barrier = false;
-        let mut wave_buffers: Vec<ComputeBufferAccess> = Vec::new();
-        let mut dispatch_buffers = Vec::new();
-        for d in dispatches {
-            carry_barrier |= d.barrier_before;
-            if runs(d) {
-                let mut barrier = carry_barrier;
-                if buffer_barriers {
-                    dispatch_buffers.clear();
-                    compute_buffer_accesses(d, &mut dispatch_buffers);
-                    barrier = order_compute_buffers(&mut wave_buffers, &dispatch_buffers, barrier);
-                }
-                carry_barrier = false;
-                active.push((d, barrier && !active.is_empty()));
-            }
-        }
+        let active = compute_barriers::plan(dispatches, buffer_barriers);
         if active.is_empty() {
             return Ok(());
         }
@@ -5039,7 +5480,7 @@ impl Metal {
         if self.trace_fails {
             let names = self.pipe_names.borrow();
             let mut l = String::from("compute: ");
-            for d in dispatches.iter().filter(|d| runs(d)) {
+            for &(d, _) in &active {
                 let k = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
                 match names.get(&k) {
                     Some(n) => l.push_str(n),
@@ -5066,7 +5507,7 @@ impl Metal {
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         target: &Texture,
-        color: [f32; 4],
+        color: [f64; 4],
         rects: &[ClearRect],
         set_on_queue: bool,
         order: Ordering<'_>,
@@ -5090,10 +5531,8 @@ impl Metal {
         {
             return Err("rectangular color clear requires a single-sampled 2D color target".into());
         }
-        if target.format.is_depth()
-            || !target.tex.usage().contains(MTLTextureUsage::RenderTarget)
-        {
-            return Err("rectangular color clear requires a renderable color format".into());
+        if target.format.is_depth() {
+            return Err("rectangular color clear requires a color format".into());
         }
 
         // Use Metal's clear conversion in the view format, including sRGB and integer targets.
@@ -5113,6 +5552,7 @@ impl Metal {
         let scratch = Texture {
             tex: self.dev.newTextureWithDescriptor(&td).ok_or("no rectangular clear texture")?,
             format: target.format,
+            target_layers: 1,
             present_view: Default::default(),
             views: Default::default(),
         };
@@ -5127,19 +5567,23 @@ impl Metal {
             set_on_queue,
             order,
             attached_heaps,
+            None,
         )?;
+        let scratch = &scratch;
         let copies: Vec<_> = regions
             .into_iter()
-            .map(|(dst_origin, size)| BlitOp::CopyTexture {
-                src: &scratch,
-                src_mip: 0,
-                src_slice: 0,
-                src_origin: [0, 0, 0],
-                size,
-                dst: target,
-                dst_mip: 0,
-                dst_slice: 0,
-                dst_origin,
+            .flat_map(|(dst_origin, size)| {
+                (0..target.target_layers).map(move |layer| BlitOp::CopyTexture {
+                    src: scratch,
+                    src_mip: 0,
+                    src_slice: 0,
+                    src_origin: [0, 0, 0],
+                    size,
+                    dst: target,
+                    dst_mip: 0,
+                    dst_slice: layer,
+                    dst_origin,
+                })
             })
             .collect();
         self.encode_blit(cb, &copies, order)
@@ -5152,6 +5596,7 @@ impl Metal {
         set_on_queue: bool,
         order: Ordering<'_>,
         attached_heaps: &mut Vec<*const Heap>,
+        folded: Option<&clear_fold::ClearLoads>,
     ) -> Result<(), String> {
         // Attachments must agree in sample count. Their sizes may differ (a 1920x1080 colour
         // target over a 3840x2160 depth target in the title's story load): the console draws into
@@ -5209,6 +5654,14 @@ impl Metal {
             }
         }
         let desc = MTLRenderPassDescriptor::new();
+        let attachments = || rp.color.iter().map(|c| c.texture).chain(rp.depth.iter().map(|d| d.texture));
+        let layers = attachments().map(|t| t.target_layers).max().unwrap_or(1);
+        if layers > 1 {
+            if attachments().any(|t| t.target_layers != layers) {
+                return Err("layered render attachments have different slice counts".into());
+            }
+            desc.setRenderTargetArrayLength(layers);
+        }
         desc.setRenderTargetWidth(rt_size.0);
         desc.setRenderTargetHeight(rt_size.1);
         if targetless {
@@ -5219,14 +5672,14 @@ impl Metal {
             let a = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
             a.setTexture(Some(&c.texture.tex));
             a.setStoreAction(MTLStoreAction::Store);
-            match c.clear {
+            match c.clear.or_else(|| folded.and_then(|loads| loads.color[i])) {
                 Some(v) => {
                     a.setLoadAction(MTLLoadAction::Clear);
                     a.setClearColor(MTLClearColor {
-                        red: v[0] as f64,
-                        green: v[1] as f64,
-                        blue: v[2] as f64,
-                        alpha: v[3] as f64,
+                        red: v[0],
+                        green: v[1],
+                        blue: v[2],
+                        alpha: v[3],
                     });
                 }
                 None => a.setLoadAction(MTLLoadAction::Load),
@@ -5291,27 +5744,41 @@ impl Metal {
             (Some(g), gf)
         };
         if let Some(dp) = &rp.depth {
+            let combined = dp.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8;
+            let single_plane_clear = folded.is_none() && rp.draws.is_empty() && combined
+                && (dp.clear.is_some() != dp.clear_stencil.is_some())
+                && baremetal_core::switch_on!(baremetal_core::switches::DEPTH_CLEAR_SKIP_UNUSED_PLANE);
             let a = desc.depthAttachment();
-            a.setTexture(Some(&dp.texture.tex));
-            a.setStoreAction(MTLStoreAction::Store);
-            match dp.clear {
-                Some(v) => {
-                    a.setLoadAction(MTLLoadAction::Clear);
-                    a.setClearDepth(v as f64);
-                }
-                None => a.setLoadAction(MTLLoadAction::Load),
-            }
-            // A combined depth and stencil texture is attached as both.
-            if dp.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8 {
-                let a = desc.stencilAttachment();
+            if single_plane_clear && dp.clear.is_none() {
+                // Leave this plane unbound so its contents remain available to later passes.
+                a.setLoadAction(MTLLoadAction::DontCare);
+                a.setStoreAction(MTLStoreAction::DontCare);
+            } else {
                 a.setTexture(Some(&dp.texture.tex));
                 a.setStoreAction(MTLStoreAction::Store);
-                match dp.clear_stencil {
+                match dp.clear.or_else(|| folded.and_then(|loads| loads.depth)) {
                     Some(v) => {
                         a.setLoadAction(MTLLoadAction::Clear);
-                        a.setClearStencil(u32::from(v));
+                        a.setClearDepth(v as f64);
                     }
                     None => a.setLoadAction(MTLLoadAction::Load),
+                }
+            }
+            if combined {
+                let a = desc.stencilAttachment();
+                if single_plane_clear && dp.clear_stencil.is_none() {
+                    a.setLoadAction(MTLLoadAction::DontCare);
+                    a.setStoreAction(MTLStoreAction::DontCare);
+                } else {
+                    a.setTexture(Some(&dp.texture.tex));
+                    a.setStoreAction(MTLStoreAction::Store);
+                    match dp.clear_stencil.or_else(|| folded.and_then(|loads| loads.stencil)) {
+                        Some(v) => {
+                            a.setLoadAction(MTLLoadAction::Clear);
+                            a.setClearStencil(u32::from(v));
+                        }
+                        None => a.setLoadAction(MTLLoadAction::Load),
+                    }
                 }
             }
         }
@@ -5377,7 +5844,6 @@ impl Metal {
                 }
             },
         );
-        let mut default_depth = None;
         // What this encoder was last given: Metal keeps it across draws and pipeline changes.
         let mut sent = SentRender::default();
         for (k, d) in rp.draws.iter().enumerate() {
@@ -5448,14 +5914,11 @@ impl Metal {
                 e.setDepthBias_slopeScale_clamp(bias, slope, clamp);
             }
             // Metal validation forbids passing nil to `setDepthStencilState:`: bind a default
-            // state object when returning from a depth/stencil pipeline to one without.
+            // state object when returning from a depth/stencil pipeline to one without (made with
+            // the device, so encoding allocates none).
             let depth = match d.pipeline.depth.as_deref() {
                 Some(depth) => Some(depth),
-                None if sent.depth.is_some() => Some(&**default_depth.get_or_insert_with(|| {
-                    self.dev
-                        .newDepthStencilStateWithDescriptor(&MTLDepthStencilDescriptor::new())
-                        .expect("default depth state")
-                })),
+                None if sent.depth.is_some() => Some(&*self.default_depth),
                 None => None,
             };
             if let Some(depth) = depth
@@ -5806,6 +6269,7 @@ impl crate::metal::Compiler {
         }
         let (mf, info) = self.mesh_function(ms.mesh, ms.layout, false)?;
         let pd = MTLMeshRenderPipelineDescriptor::new();
+        pd.setAlphaToCoverageEnabled(alpha_to_coverage(d));
         // SAFETY: this is the reflected mesh entry point of a converted mesh library.
         unsafe { pd.setMeshFunction(Some(&mf)) };
         let count = |threads: [u32; 3]| -> Result<usize, String> {
@@ -5855,7 +6319,7 @@ impl crate::metal::Compiler {
         }
         // The mesh output footprint goes with a failure: it says how near Metal's limit the
         // programs are that its compiler fails on.
-        let key = mesh_crash_key(d, ms);
+        let key = mesh_crash_key(d, ms, self.msc.target_key());
         let built = match &self.archive {
             Some(a) => a.mesh(&self.dev, &pd, &key),
             None => crate::archive::compile_mesh(&self.dev, &pd, &key, None),
@@ -6015,9 +6479,9 @@ mod compile_tests {
         let d = split_mesh_desc(&passes);
         let mesh = d.mesh.as_ref().unwrap();
         let later = MeshPipelineDesc { mesh: &passes[0], more: &[], ..*mesh };
-        crate::disk::remember_crash_in(dir.path(), mesh_crash_key(&d, &later).as_bytes());
+        crate::disk::remember_crash_in(dir.path(), mesh_crash_key(&d, &later, None).as_bytes());
 
-        let stages = select_render_stages::<()>(&d, |key| crate::disk::crashed_in(dir.path(), key), || {
+        let stages = select_render_stages::<()>(&d, None, |key| crate::disk::crashed_in(dir.path(), key), || {
             panic!("an explicit mesh needs no vertex stage identification")
         });
         assert_eq!(stages.err().as_deref(), Some(CRASH_REFUSAL));
@@ -6035,7 +6499,7 @@ mod compile_tests {
             more: &[],
         };
         let identified = std::cell::Cell::new(false);
-        let key = mesh_crash_key(&d, &mesh);
+        let key = mesh_crash_key(&d, &mesh, None);
         let crashed = |candidate: &[u8]| {
             if candidate == key.as_bytes() {
                 assert!(identified.get(), "the mesh marker requires stage identification");
@@ -6047,11 +6511,11 @@ mod compile_tests {
             Ok((crate::msc::STAGE_MESH, ()))
         };
 
-        assert!(matches!(select_render_stages(&d, crashed, identify), Ok(RenderStages::Mesh(_))));
+        assert!(matches!(select_render_stages(&d, None, crashed, identify), Ok(RenderStages::Mesh(_))));
         assert!(identified.replace(false));
 
         crate::disk::remember_crash_in(dir.path(), key.as_bytes());
-        let stages = select_render_stages(&d, crashed, identify);
+        let stages = select_render_stages(&d, None, crashed, identify);
         assert!(identified.get());
         assert_eq!(stages.err().as_deref(), Some(CRASH_REFUSAL));
     }
@@ -6063,20 +6527,20 @@ mod compile_tests {
         let d = split_mesh_desc(&passes);
         let crashed = |key: &[u8]| crate::disk::crashed_in(dir.path(), key);
         let identify = || -> Result<(i32, ()), String> { panic!("an explicit mesh needs no vertex stage identification") };
-        assert!(matches!(select_render_stages(&d, crashed, identify), Ok(RenderStages::Mesh(_))));
+        assert!(matches!(select_render_stages(&d, None, crashed, identify), Ok(RenderStages::Mesh(_))));
 
         let mesh = d.mesh.as_ref().unwrap();
         let later = MeshPipelineDesc { mesh: &passes[0], more: &[], ..*mesh };
-        let later_key = mesh_crash_key(&d, &later);
+        let later_key = mesh_crash_key(&d, &later, None);
         crate::disk::remember_crash_in(dir.path(), later_key.as_bytes());
         assert!(crashed(later_key.as_bytes()));
 
         let first_only = split_mesh_desc(&[]);
-        assert!(matches!(select_render_stages(&first_only, crashed, identify), Ok(RenderStages::Mesh(_))));
+        assert!(matches!(select_render_stages(&first_only, None, crashed, identify), Ok(RenderStages::Mesh(_))));
 
         let other_passes = [b"different secondary mesh".to_vec()];
         let other = split_mesh_desc(&other_passes);
-        assert!(matches!(select_render_stages(&other, crashed, identify), Ok(RenderStages::Mesh(_))));
+        assert!(matches!(select_render_stages(&other, None, crashed, identify), Ok(RenderStages::Mesh(_))));
     }
 
     #[test]
@@ -6087,13 +6551,42 @@ mod compile_tests {
         let crashed = |key: &[u8]| crate::disk::crashed_in(dir.path(), key);
         let unexpected_stage = || -> Result<(i32, ()), String> { panic!("vertex stage identification must not run") };
 
-        assert!(matches!(select_render_stages(&d, crashed, unexpected_stage), Ok(RenderStages::Mesh(_))));
-        crate::disk::remember_crash_in(dir.path(), mesh_crash_key(&d, d.mesh.as_ref().unwrap()).as_bytes());
-        assert_eq!(select_render_stages(&d, crashed, unexpected_stage).err().as_deref(), Some(CRASH_REFUSAL));
+        assert!(matches!(select_render_stages(&d, None, crashed, unexpected_stage), Ok(RenderStages::Mesh(_))));
+        crate::disk::remember_crash_in(dir.path(), mesh_crash_key(&d, d.mesh.as_ref().unwrap(), None).as_bytes());
+        assert_eq!(select_render_stages(&d, None, crashed, unexpected_stage).err().as_deref(), Some(CRASH_REFUSAL));
 
-        assert!(matches!(select_render_stages(&vertex, crashed, || Ok((0, ()))), Ok(RenderStages::Vertex(()))));
-        crate::disk::remember_crash_in(dir.path(), crash_key(&vertex).as_bytes());
-        assert_eq!(select_render_stages(&vertex, crashed, unexpected_stage).err().as_deref(), Some(CRASH_REFUSAL));
+        assert!(matches!(select_render_stages(&vertex, None, crashed, || Ok((0, ()))), Ok(RenderStages::Vertex(()))));
+        crate::disk::remember_crash_in(dir.path(), crash_key(&vertex, None).as_bytes());
+        assert_eq!(select_render_stages(&vertex, None, crashed, unexpected_stage).err().as_deref(), Some(CRASH_REFUSAL));
+    }
+
+    /// A crash under one converter target must not refuse the same render or mesh stages under
+    /// another, while a later run with the same target still uses the memo (#766).
+    #[test]
+    fn render_and_mesh_crash_memos_are_scoped_to_the_converter_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let apple9 = Some("min-gpu-family 1009 macos 26.0.0");
+        let apple10 = Some("min-gpu-family 1010 macos 26.0.0");
+        let crashed = |key: &[u8]| crate::disk::crashed_in(dir.path(), key);
+        let unexpected_stage = || -> Result<(i32, ()), String> { panic!("a memo refusal needs no stage identification") };
+
+        let vertex = RenderPipelineDesc { vs: b"vertex", ps: Some(b"pixel"), ..Default::default() };
+        assert_eq!(crash_key(&vertex, None), crate::disk::key(&[b"vertex", b"pixel"]));
+        crate::disk::remember_crash_in(dir.path(), crash_key(&vertex, apple9).as_bytes());
+        assert_eq!(select_render_stages(&vertex, apple9, crashed, unexpected_stage).err().as_deref(), Some(CRASH_REFUSAL));
+        assert!(matches!(
+            select_render_stages(&vertex, apple10, crashed, || Ok((0, ()))),
+            Ok(RenderStages::Vertex(()))
+        ));
+
+        let mesh = split_mesh_desc(&[]);
+        assert_eq!(crash_key(&mesh, None), crate::disk::key(&[b"primary mesh", b"amplification", b"pixel"]));
+        crate::disk::remember_crash_in(dir.path(), crash_key(&mesh, apple9).as_bytes());
+        assert_eq!(select_render_stages(&mesh, apple9, crashed, unexpected_stage).err().as_deref(), Some(CRASH_REFUSAL));
+        assert!(matches!(
+            select_render_stages(&mesh, apple10, crashed, unexpected_stage),
+            Ok(RenderStages::Mesh(_))
+        ));
     }
 
     #[test]
@@ -6116,7 +6609,7 @@ mod compile_tests {
                 dual_source: true,
                 ..Default::default()
             };
-            (OwnedDesc::of(&d), render_key(&d), crash_key(&d))
+            (OwnedDesc::of(&d), render_key(&d), crash_key(&d, None))
         };
         let d = owned.desc();
         let m = d.mesh.as_ref().unwrap();
@@ -6127,7 +6620,7 @@ mod compile_tests {
         assert_eq!(d.ps, Some(&[7, 8, 9][..]));
         assert!(d.dual_source);
         assert_eq!(render_key(&d), key);
-        assert_eq!(crash_key(&d), crash);
+        assert_eq!(crash_key(&d, None), crash);
     }
 
     #[test]
@@ -6144,22 +6637,22 @@ mod compile_tests {
             }),
             ..Default::default()
         };
-        let (key, crash) = (render_key(&d), crash_key(&d));
+        let (key, crash) = (render_key(&d), crash_key(&d, None));
         d.mesh.as_mut().unwrap().mesh = &[2, 1];
         assert_ne!(render_key(&d), key);
-        assert_ne!(crash_key(&d), crash);
+        assert_ne!(crash_key(&d, None), crash);
         d.mesh.as_mut().unwrap().mesh = &[1, 2];
         // A further pass is part of the pipeline; each pass is compiled, and a compiler crash
         // on it remembered, by itself.
         let passes = [vec![9u8]];
         d.mesh.as_mut().unwrap().more = &passes;
         assert_ne!(render_key(&d), key);
-        assert_eq!(crash_key(&d), crash);
+        assert_eq!(crash_key(&d, None), crash);
         assert_eq!(OwnedDesc::of(&d).desc().mesh.unwrap().more, &passes[..]);
         d.mesh.as_mut().unwrap().more = &[];
         d.mesh.as_mut().unwrap().amplification = Some(&[4, 3]);
         assert_ne!(render_key(&d), key);
-        assert_ne!(crash_key(&d), crash);
+        assert_ne!(crash_key(&d, None), crash);
         d.mesh.as_mut().unwrap().amplification = Some(&[3, 4]);
         d.mesh.as_mut().unwrap().layout = Some(&changed_layout);
         assert_ne!(render_key(&d), key);
@@ -6193,7 +6686,7 @@ mod render_target_tests {
     use super::*;
     use objc2_foundation::NSString;
 
-    fn draw_green_triangles(metal: &Metal, target: &Texture, clear: Option<[f32; 4]>, viewports: &[Option<Viewport>]) {
+    fn draw_green_triangles(metal: &Metal, target: &Texture, clear: Option<[f64; 4]>, viewports: &[Option<Viewport>]) {
         let pipeline = green_pipeline(metal, false, None);
         let draws: Vec<_> = viewports.iter().map(|&viewport| (&pipeline, DrawState { viewport, ..Default::default() })).collect();
         draw_triangles(metal, target, None, clear, &draws);
@@ -6240,13 +6733,8 @@ mod render_target_tests {
         }
     }
 
-    /// Draws one pass of `draws` (each a full-viewport triangle) into `target`, and `depth`
-    /// cleared to 1.
-    fn draw_triangles(metal: &Metal, target: &Texture, depth: Option<&Texture>, clear: Option<[f32; 4]>, draws: &[(&RenderPipeline, DrawState)]) {
-        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
-        let queue = metal.create_queue().unwrap();
-        let fence = metal.create_fence(0).unwrap();
-        let passes = [Pass::Render(RenderPass {
+    fn triangle_pass<'a>(target: &'a Texture, depth: Option<&'a Texture>, clear: Option<[f64; 4]>, draws: &[(&'a RenderPipeline, DrawState)]) -> RenderPass<'a, Metal> {
+        RenderPass {
             color: vec![ColorTarget { texture: target, clear }],
             depth: depth.map(|texture| DepthTarget { texture, clear: Some(1.0), clear_stencil: None }),
             draws: draws.iter().map(|&(pipeline, state)| Draw {
@@ -6271,7 +6759,16 @@ mod render_target_tests {
                 count: None,
             }).collect(),
             barrier_before: true,
-        })];
+        }
+    }
+
+    /// Draws one pass of `draws` (each a full-viewport triangle) into `target`, and `depth`
+    /// cleared to 1.
+    fn draw_triangles(metal: &Metal, target: &Texture, depth: Option<&Texture>, clear: Option<[f64; 4]>, draws: &[(&RenderPipeline, DrawState)]) {
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let queue = metal.create_queue().unwrap();
+        let fence = metal.create_fence(0).unwrap();
+        let passes = [Pass::Render(triangle_pass(target, depth, clear, draws))];
         metal.submit_passes(&queue, &PassSubmission {
             passes: &passes,
             waits: &[],
@@ -6281,14 +6778,122 @@ mod render_target_tests {
     }
 
     #[test]
+    fn folding_consecutive_render_clears_preserves_color_and_depth() {
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let mut metal = Metal::new().expect("Metal device").with_pass_timing();
+        let queue = metal.create_queue().unwrap();
+        let fence = metal.create_fence(0).unwrap();
+        let pipeline = green_pipeline(&metal, true, Some(MTLCompareFunction::Less));
+        let texture = |format| {
+            let mut desc = TextureDesc::d2(format, 16, 16);
+            desc.render_target = true;
+            metal.create_texture(&desc).unwrap()
+        };
+        let color = texture(Format::Rgba8Unorm);
+        let depth = texture(Format::D32Float);
+        let mut seed = triangle_pass(&color, Some(&depth), Some([0.0, 0.0, 1.0, 1.0]), &[]);
+        seed.depth.as_mut().unwrap().clear = Some(0.0);
+        let first_color = triangle_pass(&color, None, Some([1.0, 1.0, 0.0, 1.0]), &[]);
+        let mut clear_color = triangle_pass(&color, None, Some([1.0, 0.0, 0.0, 1.0]), &[]);
+        clear_color.barrier_before = false;
+        let mut clear_depth = triangle_pass(&color, Some(&depth), None, &[]);
+        clear_depth.color.clear();
+        clear_depth.barrier_before = false;
+        let state = DrawState { scissor: Some([0, 0, 8, 16]), ..Default::default() };
+        let mut draw = triangle_pass(&color, Some(&depth), None, &[(&pipeline, state)]);
+        draw.depth.as_mut().unwrap().clear = None;
+        assert!(clear_fold::loads([&clear_color, &clear_depth], &draw).is_none(), "honor a recorded barrier");
+        draw.barrier_before = false;
+        assert!(clear_fold::loads([&clear_color, &clear_depth], &draw).is_some());
+        let heap = metal.create_heap(HeapKind::Resource, 1).unwrap();
+        metal.write_texture(&heap, 0, &color, 0.0);
+        let ranges = [crate::backend::HeapRange { start: 0, end: 1, writes: false, fragment: true }];
+        draw.draws[0].heaps.resource = Some(&heap);
+        draw.draws[0].heap_access = HeapAccess { all_stages: 0, all_writes: false, ranges: &ranges };
+        assert!(clear_fold::loads([&clear_color, &clear_depth], &draw).is_none(), "a shader can read the cleared attachment");
+        draw.draws[0].heaps.resource = None;
+        draw.draws[0].heap_access = HeapAccess::default();
+        let passes = [
+            Pass::Render(seed),
+            Pass::Render(first_color),
+            Pass::Render(clear_color),
+            Pass::Render(clear_depth),
+            Pass::Render(draw),
+        ];
+        assert!(clear_fold::next_draw(&passes).is_none(), "a barrier cuts the clear run");
+        assert_eq!(clear_fold::next_draw(&passes[1..]).map(|(next, _, _)| next), Some(3));
+        let mut images = [[0u8; 16 * 16 * 4]; 2];
+        for (i, pixels) in images.iter_mut().enumerate() {
+            metal.fold_render_clears = i > 0;
+            let value = i as u64 + 1;
+            metal.submit_passes(&queue, &PassSubmission {
+                waits: &[], passes: &passes, signals: &[(&fence, value)],
+            }).unwrap();
+            assert!(metal.wait(&fence, value, 2000));
+            if let Some(timing) = &metal.pass_timing {
+                // The timestamp handler can run after the GPU signals the fence.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let keys = loop {
+                    let (keys, buffers) = timing.snapshot();
+                    if buffers == value {
+                        break keys;
+                    }
+                    assert!(std::time::Instant::now() < deadline, "missing timestamps for submission {value}");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                };
+                let clears = keys.iter().find(|(key, _, _)| key == "render 0 draws").unwrap().1;
+                assert_eq!(clears, if i == 0 { 4 } else { 5 }, "folded submission must add only its seed clear");
+                assert_eq!(keys.iter().map(|(_, count, _)| *count).sum::<u64>(), if i == 0 { 5 } else { 7 });
+            }
+            metal.read_texture(&color, 0, 0, pixels, 16 * 4, 0);
+        }
+        assert_eq!(images[0], images[1]);
+        for (i, pixel) in images[1].as_chunks::<4>().0.iter().enumerate() {
+            let expected = if i % 16 < 8 { [0, 255, 0, 255] } else { [255, 0, 0, 255] };
+            assert_eq!(*pixel, expected);
+        }
+    }
+
+    #[test]
     fn a_draw_into_a_narrowed_render_target_view_preserves_neighbors() {
-        let metal = Metal::new().expect("Metal device");
+        narrowed_view_preserves_neighbors(Metal::new().expect("Metal device"), MTLStorageMode::Shared);
+    }
+
+    /// `BAREMETAL_PRIVATE_TARGETS` (#745 C4.1): the same draw, uploads and readbacks give the same
+    /// bytes when the target is private and the CPU copies go through blits.
+    #[test]
+    fn a_private_render_target_keeps_cpu_copies_and_draws() {
+        narrowed_view_preserves_neighbors(Metal::new().expect("Metal device").with_private_targets(8), MTLStorageMode::Private);
+        let metal = Metal::new().expect("Metal device").with_private_targets(8);
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        desc.render_target = true;
+        let texture = metal.create_texture(&desc).unwrap();
+        assert_eq!(texture.tex.storageMode(), MTLStorageMode::Private);
+        metal.upload_texture(&texture, 0, 0, &[9, 9, 9, 9].repeat(64), 32, 0);
+        let rows: Vec<u8> = (0..4 * 8 * 4).map(|i| i as u8).collect();
+        metal.upload_texture_rows(&texture, (0, 0), 2..6, &rows, 32);
+        let mut got = vec![0; 8 * 8 * 4];
+        metal.read_texture(&texture, 0, 0, &mut got, 32, 0);
+        assert_eq!(&got[..64], &[9; 64][..], "rows above the upload keep their bytes");
+        assert_eq!(&got[64..192], &rows[..], "uploaded rows read back");
+        assert_eq!(&got[192..], &[9; 64][..], "rows below the upload keep their bytes");
+        // Narrower than the threshold, depth, and non-targets stay shared.
+        let narrow = metal.create_texture(&TextureDesc { render_target: true, ..TextureDesc::d2(Format::Rgba8Unorm, 4, 4) }).unwrap();
+        assert_eq!(narrow.tex.storageMode(), MTLStorageMode::Shared);
+        let plain = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 8, 8)).unwrap();
+        assert_eq!(plain.tex.storageMode(), MTLStorageMode::Shared);
+        let depth = metal.create_texture(&TextureDesc { render_target: true, ..TextureDesc::d2(Format::D32Float, 8, 8) }).unwrap();
+        assert_eq!(depth.tex.storageMode(), MTLStorageMode::Shared);
+    }
+
+    fn narrowed_view_preserves_neighbors(metal: Metal, storage: MTLStorageMode) {
         let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
         desc.dim = TexDim::D2Array;
         desc.depth_or_layers = 2;
         desc.mips = 2;
         desc.render_target = true;
         let texture = metal.create_texture(&desc).unwrap();
+        assert_eq!(texture.tex.storageMode(), storage);
         let sentinel = |mip, slice| [17 + (mip * 40 + slice * 80) as u8, 31, 47, 255];
         for slice in 0..2 {
             for mip in 0..2 {
@@ -6318,6 +6923,36 @@ mod render_target_tests {
         }
     }
 
+    /// #745 C1.2: two views of one target over the same level and slice are one attachment;
+    /// another level, another slice or another texture is not.
+    #[test]
+    fn views_of_the_same_level_are_the_same_attachment() {
+        let metal = Metal::new().expect("Metal device");
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        desc.dim = TexDim::D2Array;
+        desc.depth_or_layers = 2;
+        desc.mips = 2;
+        desc.render_target = true;
+        let texture = metal.create_texture(&desc).unwrap();
+        let other = metal.create_texture(&desc).unwrap();
+        let view = |t: &Texture, mip, slice| {
+            metal.create_texture_view(t, &ViewDesc {
+                format: Format::Rgba8Unorm,
+                dim: None,
+                mips: (mip, 1),
+                slices: (slice, 1),
+                swizzle: ViewDesc::IDENTITY,
+            }).unwrap()
+        };
+        let (a, b) = (view(&texture, 0, 1), view(&texture, 0, 1));
+        assert!(metal.same_attachment(&a, &b), "one level and slice through two views");
+        assert!(metal.same_attachment(&a, &a));
+        assert!(!metal.same_attachment(&a, &view(&texture, 1, 1)), "another level");
+        assert!(!metal.same_attachment(&a, &view(&texture, 0, 0)), "another slice");
+        assert!(!metal.same_attachment(&a, &view(&other, 0, 1)), "another texture");
+        assert!(!metal.same_attachment(&texture, &other));
+    }
+
     #[test]
     fn default_viewport_restores_the_full_target_in_the_same_pass() {
         let metal = Metal::new().expect("Metal device");
@@ -6338,6 +6973,43 @@ mod render_target_tests {
         metal.read_texture(&target, 0, 0, &mut pixels, 16 * 4, 0);
         assert_eq!(pixels.as_chunks::<4>().0[8 * 16 + 12], [0, 255, 0, 255],
                    "the second draw must reach (12, 8) outside the first viewport");
+    }
+
+    /// Metal returning no depth-stencil state is an error of the pipeline that needs one, not a
+    /// host panic (#501).
+    #[test]
+    fn a_refused_depth_state_fails_the_pipeline() {
+        let metal = Metal::new().expect("Metal device");
+        let pso = green_pipeline(&metal, true, None).pso;
+        let desc = RenderPipelineDesc { depth: Some(Format::D32Float), depth_test: Some((true, Compare::Less)), ..Default::default() };
+        REFUSE_DEPTH_STATE.with(|r| r.set(true));
+        let made = metal.finish_render(&desc, pso.clone(), None);
+        REFUSE_DEPTH_STATE.with(|r| r.set(false));
+        assert!(made.is_err(), "a pipeline without its depth state must not be made");
+        assert!(metal.finish_render(&desc, pso, None).unwrap().depth.is_some());
+    }
+
+    /// The state bound when a draw without depth state follows one with is made with the device,
+    /// not while encoding: a pass encodes even when Metal would make no more (#501).
+    #[test]
+    fn the_default_depth_state_is_not_made_while_encoding() {
+        let metal = Metal::new().expect("Metal device");
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        desc.render_target = true;
+        let target = metal.create_texture(&desc).unwrap();
+        let mut desc = TextureDesc::d2(Format::D32Float, 16, 16);
+        desc.render_target = true;
+        let depth = metal.create_texture(&desc).unwrap();
+        let plain = green_pipeline(&metal, true, None);
+        let always = green_pipeline(&metal, true, Some(MTLCompareFunction::Always));
+        REFUSE_DEPTH_STATE.with(|r| r.set(true));
+        draw_triangles(&metal, &target, Some(&depth), Some([0.0; 4]), &[
+            (&always, DrawState::default()),
+            (&plain, DrawState::default()),
+        ]);
+        let again = Metal::new();
+        REFUSE_DEPTH_STATE.with(|r| r.set(false));
+        assert!(again.is_err(), "a device without a default depth state must not be made");
     }
 
     #[test]
@@ -6387,6 +7059,28 @@ mod owed_tests {
     use super::*;
     use crate::backend::ComputeBackend;
     use crate::mem::{Region, page_size};
+
+    #[test]
+    fn isolated_clears_publish_their_fences_to_the_next_wave() {
+        let m = Metal::new().unwrap();
+        let target = m.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 2, 2)).unwrap();
+        let clear = Pass::Render(RenderPass {
+            color: vec![ColorTarget { texture: &target, clear: Some([0.0; 4]) }],
+            depth: None,
+            draws: vec![],
+            barrier_before: false,
+        });
+        assert!(isolates_clear_blit_wave(&clear));
+        assert!(isolates_clear_blit_wave(&Pass::Blit(vec![])));
+        assert!(!isolates_clear_blit_wave(&Pass::Compute(&[])));
+        let order = Order::new(&m.dev, true);
+        let fence = m.dev.newFence().unwrap();
+        let ptr = Retained::as_ptr(&fence);
+        order.curr_wave.borrow_mut().push(fence);
+        order.barrier();
+        assert!(order.prev_wave.borrow().iter().any(|f| Retained::as_ptr(f) == ptr));
+        assert!(order.curr_wave.borrow().is_empty());
+    }
 
     /// `BAREMETAL_PASS_TIMING`: each pass of a submission is timed on the GPU and kept under its key;
     /// a pass that writes 64 MiB takes longer than ones of a few bytes.
@@ -6546,6 +7240,322 @@ mod owed_tests {
         assert_eq!(q.3.get(), order, "the queue's order value moved for a submission that never committed");
         m.submit_passes(&q, &PassSubmission { waits: &[], passes: &[], signals: &[(&fence, 1)] }).unwrap();
         assert!(m.wait(&fence, 1, 5000), "the next submission of the queue was held");
+    }
+
+    /// A refused pass's fills are re-encoded in its command buffer (#80) before the queue's order
+    /// event is raised (#478): the queue's next command buffer waits for nothing but that event,
+    /// and an event signal covers only the work encoded before it. So once the order event has
+    /// reached the submission's value, the whole fill has landed. With the event signalled before
+    /// the fill, it was reached while the 64 MiB fill still ran.
+    #[test]
+    fn a_refused_pass_fills_land_before_the_queue_order_event() {
+        let _shared = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let m = Metal::new().unwrap();
+        const BIG: usize = 64 << 20;
+        let region = Region::new(BIG + page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let q = m.create_queue().unwrap();
+        q.1.set(true); // as with the pool's residency set: the order event is in play
+        let fence = m.create_fence(0).unwrap();
+        let passes = [Pass::Blit(vec![BlitOp::Fill {
+            dst: (&buf, region.ptr as *const u8),
+            len: BIG,
+            value: 7,
+        }])];
+        REFUSE_BLITS.with(|r| r.set(0b1));
+        let failed = m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes,
+                signals: &[(&fence, 1)],
+            },
+        );
+        REFUSE_BLITS.with(|r| r.set(0));
+        let failed = failed.unwrap_err();
+        assert!(failed.committed);
+        assert_eq!(failed.refused, [0], "the blit pass was refused");
+        // What the queue's next command buffer waits for: as soon as it is reached, the fill's
+        // last word is read.
+        let value = q.3.get();
+        let start = std::time::Instant::now();
+        while q.2.signaledValue() < value {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "the order event was never raised"
+            );
+            std::hint::spin_loop();
+        }
+        // SAFETY: inside the region; the GPU wrote it before raising the order event.
+        let last = unsafe { region.ptr.add(BIG - 1).read_volatile() };
+        assert_eq!(
+            last, 7,
+            "the order event was raised before the refused pass's fill landed"
+        );
+        assert!(m.wait(&fence, 1, 5000), "the fence signal still landed");
+        // SAFETY: inside the region; the GPU is done with it.
+        let bytes = unsafe { std::slice::from_raw_parts(region.ptr, BIG) };
+        assert!(
+            bytes.iter().step_by(4096).all(|&b| b == 7),
+            "the refused pass's fill was re-encoded"
+        );
+    }
+
+    /// A refused pass's fills whose re-encode Metal refuses too (no blit encoder for the command
+    /// buffer, again) are not lost: the queue's order event and the fence signals are held off the
+    /// GPU, and the completion handler writes the fills on the CPU after the command buffer's
+    /// passes have run, then raises them. Signalled on the GPU anyway, the fence and the order
+    /// event were reached with the fill never written.
+    #[test]
+    fn a_refused_pass_fills_that_cannot_be_re_encoded_are_paid_before_the_signals() {
+        let _shared = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let m = Metal::new().unwrap();
+        let len = page_size();
+        let region = Region::new(2 * len, None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let q = m.create_queue().unwrap();
+        q.1.set(true); // as with the pool's residency set: the order event is in play
+        let fence = m.create_fence(0).unwrap();
+        let passes = [Pass::Blit(vec![BlitOp::Fill {
+            dst: (&buf, region.ptr as *const u8),
+            len,
+            value: 7,
+        }])];
+        REFUSE_BLITS.with(|r| r.set(0b11)); // the pass, then its fills' re-encode
+        let failed = m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes,
+                signals: &[(&fence, 1)],
+            },
+        );
+        REFUSE_BLITS.with(|r| r.set(0));
+        let failed = failed.unwrap_err();
+        assert!(failed.committed);
+        assert_eq!(failed.refused, [0], "the blit pass was refused");
+        let value = q.3.get();
+        let start = std::time::Instant::now();
+        while q.2.signaledValue() < value {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "the order event was never raised"
+            );
+            std::hint::spin_loop();
+        }
+        // SAFETY: inside the region; written before the order event was raised.
+        let first = unsafe { region.ptr.read_volatile() };
+        assert_eq!(
+            first, 7,
+            "the order event was raised with the refused pass's fill never written"
+        );
+        assert!(m.wait(&fence, 1, 5000), "the fence signal still landed");
+        // SAFETY: inside the region; written before the fence was raised.
+        let bytes = unsafe { std::slice::from_raw_parts(region.ptr, len) };
+        assert!(
+            bytes.iter().all(|&b| b == 7),
+            "the fence was raised with the refused pass's fill never written"
+        );
+    }
+
+    /// The same at a piece boundary of a split submission: a refused pass's fills whose re-encode
+    /// is refused hold the piece event, which releases the next piece; the piece's completion
+    /// writes them, then raises it. Signalled on the GPU anyway, the next piece and the fence
+    /// went on with the fill never written.
+    #[test]
+    fn a_piece_refused_fills_that_cannot_be_re_encoded_are_paid_before_the_piece_event() {
+        let _shared = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let m = Metal::new().unwrap().with_passes_per_buffer(1);
+        let len = page_size();
+        let region = Region::new(2 * len, None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        // SAFETY: inside the region.
+        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+        let q = m.create_queue().unwrap();
+        q.1.set(true);
+        let fence = m.create_fence(0).unwrap();
+        let passes = [
+            Pass::Blit(vec![BlitOp::Fill {
+                dst: (&buf, at(0)),
+                len,
+                value: 7,
+            }]),
+            Pass::Blit(vec![BlitOp::Fill {
+                dst: (&buf, at(len)),
+                len,
+                value: 9,
+            }]),
+        ];
+        REFUSE_BLITS.with(|r| r.set(0b11)); // the first pass, then its fills' re-encode
+        let failed = m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes,
+                signals: &[(&fence, 1)],
+            },
+        );
+        REFUSE_BLITS.with(|r| r.set(0));
+        let failed = failed.unwrap_err();
+        assert!(failed.committed);
+        assert_eq!(failed.refused, [0], "the first blit pass was refused");
+        assert!(m.wait(&fence, 1, 5000), "the fence signal still landed");
+        // SAFETY: inside the region; written before the fence was raised.
+        let bytes = unsafe { std::slice::from_raw_parts(region.ptr, 2 * len) };
+        assert!(
+            bytes[..len].iter().all(|&b| b == 7),
+            "the next piece went on with the refused pass's fill never written"
+        );
+        assert!(bytes[len..].iter().all(|&b| b == 9), "the next piece ran");
+    }
+
+    /// A refused pass's fills re-encoded after a kept blit pass land after it (the re-encode waits
+    /// on the order fence): where both write, the refused pass's later value stays. A guard of the
+    /// re-encode's path behind a kept pass: on an M-series GPU it also passed with that wait
+    /// taken out (Metal kept the two blit encoders in order on its own).
+    #[test]
+    fn a_refused_pass_fills_land_after_a_kept_blit_pass_before_it() {
+        let _shared = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let m = Metal::new().unwrap();
+        const BIG: usize = 64 << 20;
+        let region = Region::new(BIG + page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        // SAFETY: inside the region.
+        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+        let q = m.create_queue().unwrap();
+        q.1.set(true);
+        let fence = m.create_fence(0).unwrap();
+        let passes = [
+            Pass::Blit(vec![BlitOp::Fill {
+                dst: (&buf, at(0)),
+                len: BIG,
+                value: 5,
+            }]),
+            Pass::Blit(vec![BlitOp::Fill {
+                dst: (&buf, at(BIG - 4096)),
+                len: 4096,
+                value: 7,
+            }]),
+        ];
+        REFUSE_BLITS.with(|r| r.set(0b10)); // the second pass only; its fills' re-encode is kept
+        let failed = m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes,
+                signals: &[(&fence, 1)],
+            },
+        );
+        REFUSE_BLITS.with(|r| r.set(0));
+        let failed = failed.unwrap_err();
+        assert!(failed.committed);
+        assert_eq!(failed.refused, [1], "the second blit pass was refused");
+        assert!(m.wait(&fence, 1, 5000), "the fence signal landed");
+        // SAFETY: inside the region; the GPU is done with it.
+        let bytes = unsafe { std::slice::from_raw_parts(region.ptr, BIG) };
+        assert!(
+            bytes[..BIG - 4096].iter().step_by(4096).all(|&b| b == 5),
+            "the kept pass ran"
+        );
+        assert!(
+            bytes[BIG - 4096..].iter().all(|&b| b == 7),
+            "the re-encoded fill ran after the kept pass"
+        );
+    }
+
+    /// On a queue the host does not order (no residency sets), held fills still come before the
+    /// queue's next command buffer: Metal's hazard tracking orders it after the GPU work of the
+    /// one that held them, not after that one's completion handler writes them, so it waits for
+    /// the queue's order event, which the handler raises after the fills. Without that wait the
+    /// next command buffer read the word before the fill, and the fill then overwrote the newer
+    /// value it wrote. Held by the last command buffer, then at a piece boundary (the piece
+    /// event, which the later pieces wait for).
+    #[test]
+    fn held_fills_land_before_the_next_command_buffer_of_an_unordered_queue() {
+        let _shared = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        for split in [false, true] {
+            let m = Metal::new()
+                .unwrap()
+                .with_passes_per_buffer(usize::from(split));
+            const BIG: usize = 16 << 20;
+            let region = Region::new(BIG + 3 * page_size(), None).unwrap();
+            let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+            // SAFETY: inside the region.
+            let at = |o: usize| unsafe { region.ptr.add(o) };
+            let (word, copy, other) = (BIG, BIG + page_size(), BIG + 2 * page_size());
+            let q = m.create_queue().unwrap();
+            q.1.set(false); // no residency sets: only Metal's hazard tracking orders the queue
+            let fill = |o: usize, len: usize, value: u8| BlitOp::Fill {
+                dst: (&buf, at(o) as *const u8),
+                len,
+                value,
+            };
+            for round in 0..10 {
+                // SAFETY: inside the region; the GPU is done with it.
+                unsafe { std::ptr::write_bytes(region.ptr, 0, region.len) };
+                let (a, b) = (m.create_fence(0).unwrap(), m.create_fence(0).unwrap());
+                let held = [
+                    Pass::Blit(vec![fill(0, BIG, 5)]),
+                    Pass::Blit(vec![fill(word, 4096, 7)]),
+                    Pass::Blit(vec![fill(other, 16, 1)]),
+                ];
+                // The second pass and its fills' re-encode are refused: in one command buffer
+                // the re-encode comes after the third pass, in pieces before it.
+                REFUSE_BLITS.with(|r| r.set(if split { 0b0110 } else { 0b1010 }));
+                let failed = m.submit_passes(
+                    &q,
+                    &PassSubmission {
+                        waits: &[],
+                        passes: &held,
+                        signals: &[(&a, 1)],
+                    },
+                );
+                REFUSE_BLITS.with(|r| r.set(0));
+                assert_eq!(
+                    failed.unwrap_err().refused,
+                    [1],
+                    "split {split}: the second pass was refused"
+                );
+                // The queue's next command buffer reads the word, then writes a newer value.
+                let next = [
+                    Pass::Blit(vec![BlitOp::Copy {
+                        src: (&buf, at(word) as *const u8),
+                        dst: (&buf, at(copy) as *const u8),
+                        len: 4096,
+                    }]),
+                    Pass::Blit(vec![fill(word, 4096, 9)]),
+                ];
+                m.submit_passes(
+                    &q,
+                    &PassSubmission {
+                        waits: &[],
+                        passes: &next,
+                        signals: &[(&b, 1)],
+                    },
+                )
+                .unwrap();
+                assert!(
+                    m.wait(&a, 1, 5000),
+                    "split {split} round {round}: the held fence signal landed"
+                );
+                assert!(
+                    m.wait(&b, 1, 5000),
+                    "split {split} round {round}: the next submission ran"
+                );
+                // A late completion handler of the first command buffer would write the word now.
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                // SAFETY: inside the region; the GPU is done with it.
+                let (read, last) = unsafe { (at(copy).read_volatile(), at(word).read_volatile()) };
+                assert_eq!(
+                    read, 7,
+                    "split {split} round {round}: the next command buffer read the word before the held fill"
+                );
+                assert_eq!(
+                    last, 9,
+                    "split {split} round {round}: the held fill overwrote the next command buffer's value"
+                );
+            }
+        }
     }
 
     /// A piece of a split submission that the GPU fails (here one the test drops: its passes and
@@ -6933,6 +7943,92 @@ mod owed_tests {
 #[cfg(test)]
 mod sampler_tests {
     use super::*;
+
+    #[test]
+    fn linear_sampler_reductions_use_distinct_metal_settings() {
+        use objc2_foundation::NSObjectProtocol;
+        let d = SamplerDesc {
+            min: Filter::Linear,
+            mag: Filter::Linear,
+            mip: Filter::Linear,
+            ..SamplerDesc::default()
+        };
+        let sd = dynamic_sampler_descriptor(&d);
+        if !sd.respondsToSelector(objc2::sel!(setReductionMode:)) {
+            return;
+        }
+        for (reduction, expected) in [
+            (SamplerReduction::Minimum, MTLSamplerReductionMode::Minimum),
+            (SamplerReduction::Maximum, MTLSamplerReductionMode::Maximum),
+        ] {
+            set_sampler_reduction(&sd, &SamplerDesc { reduction, ..d });
+            assert_eq!(sd.reductionMode(), expected);
+        }
+    }
+
+    #[test]
+    fn linear_samplers_return_minimum_average_and_maximum_on_apple10() {
+        use objc2_foundation::NSString;
+
+        if !baremetal_core::switch_on!(baremetal_core::switches::SAMPLER_REDUCTION) {
+            return;
+        }
+        let metal = Metal::new().expect("Metal device");
+        if !metal.dev.supportsFamily(MTLGPUFamily::Apple10) {
+            eprintln!("sampler reduction requires Apple10");
+            return;
+        }
+        let source = metal.create_texture(&TextureDesc {
+            mips: 2, ..TextureDesc::d2(Format::R32Float, 2, 2)
+        }).unwrap();
+        let data: Vec<_> = [0f32, 1., 2., 3.].into_iter().flat_map(f32::to_ne_bytes).collect();
+        metal.upload_texture(&source, 0, 0, &data, 8, 0);
+        metal.upload_texture(&source, 1, 0, &1.5f32.to_ne_bytes(), 4, 0);
+        let output = metal.create_texture(&TextureDesc {
+            unordered_access: true, ..TextureDesc::d2(Format::R32Float, 1, 1)
+        }).unwrap();
+        let source_code = NSString::from_str(r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void measure(texture2d<float> input [[texture(0)]],
+                                texture2d<float, access::write> output [[texture(1)]],
+                                sampler filter [[sampler(0)]]) {
+                output.write(input.sample(filter, float2(0.5), level(0)), uint2(0));
+            }
+        "#);
+        let lib = metal.dev.newLibraryWithSource_options_error(&source_code, None).unwrap();
+        let function = lib.newFunctionWithName(&NSString::from_str("measure")).unwrap();
+        let pipeline = metal.dev.newComputePipelineStateWithFunction_error(&function).unwrap();
+        let queue = metal.dev.newCommandQueue().unwrap();
+        let desc = SamplerDesc {
+            min: Filter::Linear, mag: Filter::Linear, mip: Filter::Linear,
+            ..SamplerDesc::default()
+        };
+        for (reduction, expected) in [
+            (SamplerReduction::Minimum, 0.0),
+            (SamplerReduction::WeightedAverage, 1.5),
+            (SamplerReduction::Maximum, 3.0),
+        ] {
+            let sampler = metal.create_sampler(&SamplerDesc { reduction, ..desc }).unwrap();
+            let cb = queue.commandBuffer().unwrap();
+            let encoder = cb.computeCommandEncoder().unwrap();
+            encoder.setComputePipelineState(&pipeline);
+            // SAFETY: these are the three bindings declared by measure.
+            unsafe {
+                encoder.setTexture_atIndex(Some(&source.tex), 0);
+                encoder.setTexture_atIndex(Some(&output.tex), 1);
+                encoder.setSamplerState_atIndex(Some(&sampler.0), 0);
+            }
+            encoder.dispatchThreadgroups_threadsPerThreadgroup(size([1, 1, 1]), size([1, 1, 1]));
+            encoder.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+            assert_eq!(cb.status(), MTLCommandBufferStatus::Completed);
+            let mut result = [0; 4];
+            metal.read_texture(&output, 0, 0, &mut result, 4, 0);
+            assert_eq!(f32::from_ne_bytes(result), expected, "{reduction:?}");
+        }
+    }
 
     #[test]
     fn dynamic_samplers_apply_the_metal_border_descriptor() {
@@ -7613,6 +8709,28 @@ mod heap_set_tests {
     }
 
     #[test]
+    fn title_aliases_and_stitched_spans_stay_off_pool_set() {
+        let m = Metal::new().unwrap().with_residency_sets(true);
+        let q = m.create_queue().unwrap();
+        let layout = std::alloc::Layout::from_size_align(65536, 65536).unwrap();
+        // SAFETY: non-zero 64 KiB page-aligned allocation; outlives `alias` and `span`.
+        let mem = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!mem.is_null());
+        let alias = m.wrap_title_alias(mem, layout.size()).unwrap();
+        let (span, _) = m.wrap_title_span(layout.size(), &[(0, mem, layout.size())]).unwrap();
+        assert!(!alias.pool, "title aliases must stay encoder-named");
+        assert!(!span.pool, "stitched spans must stay encoder-named");
+        m.make_resident(&q, &[&alias, &span]).unwrap();
+        assert!(!alias.is_resident(), "title alias must never join pool_set");
+        assert!(!span.is_resident(), "stitched span must never join pool_set");
+        assert_eq!(m.residency_counts().added, 0);
+        drop(span);
+        drop(alias);
+        // SAFETY: both Metal buffers have dropped and no command buffer used them.
+        unsafe { std::alloc::dealloc(mem, layout) };
+    }
+
+    #[test]
     fn tracked_title_wrap_stays_off_pool_set_and_signals_deallocator_after_heap_and_gpu_finish() {
         let _order = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let m = Metal::new().unwrap().with_residency_sets(true);
@@ -8098,7 +9216,7 @@ mod heap_usage_tests {
     #[test]
     fn heap_allocations_give_each_allocation_once_with_its_latest_use() {
         use objc2_foundation::NSObjectProtocol;
-        let Ok(mut m) = Metal::new() else { return };
+        let Some(mut m) = crate::msc::test_resource(Metal::new()) else { return };
         if !m.dev.respondsToSelector(objc2::sel!(newResidencySetWithDescriptor:error:)) {
             return;
         }
@@ -8126,7 +9244,7 @@ mod heap_usage_tests {
 
     #[test]
     fn texture_views_reinterpret_cube_and_array_dimensions_and_refuse_invalid_shapes() {
-        let Ok(m) = Metal::new() else { return };
+        let Some(m) = crate::msc::test_resource(Metal::new()) else { return };
         let mut cube_backing = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
         cube_backing.dim = TexDim::D2Array;
         cube_backing.depth_or_layers = 12;
@@ -8467,6 +9585,60 @@ mod indirect_tally_tests {
 mod unaligned_typed_view_tests {
     use super::*;
     use crate::mem::{Region, page_size};
+
+    /// `BAREMETAL_TEXBUF_WINDOW`: read-only views that start in one window of 256 elements get
+    /// the same texture (start and width), each with its own element offset (at most 255) and a
+    /// width that holds all of it; a view that starts inside an element, or that the buffer's
+    /// end cuts, gets none (the exact texture).
+    #[test]
+    fn views_in_one_window_share_a_texture_that_holds_each() {
+        const MB: usize = 1 << 20;
+        // R32Float ring views of 40-412 bytes, packed: one 1 KiB window, one texture.
+        let a = texbuf_window(0xf9_9918, 204 / 4, 4, 16, 16 * MB).unwrap();
+        let b = texbuf_window(0xf9_9b1c, 412 / 4, 4, 16, 16 * MB).unwrap();
+        let c = texbuf_window(0xf9_9a28, 40 / 4, 4, 16, 16 * MB).unwrap();
+        assert_eq!((a.0, a.2), (0xf9_9800, 256));
+        assert_eq!((a.0, a.2), (c.0, c.2), "same window, same width");
+        assert_eq!((a.1, c.1), (0x118 / 4, 0x228 / 4), "own element offsets");
+        assert_eq!(b, (0xf9_9800, 0x31c / 4, 512), "a view past the window's end: a wider texture");
+        for (offset, elems, elem) in [(0x1dd2usize, 32usize, 2usize), (0x1e88, 8, 8), (0x100c, 16, 4), (0x3ff0, 1000, 16)] {
+            let (start, skip, width) = texbuf_window(offset, elems, elem, 16, 16 * MB).unwrap();
+            assert!(start.is_multiple_of(16) && skip <= 255, "{offset:#x}");
+            assert_eq!(start + skip * elem, offset, "{offset:#x}: the view's first element");
+            assert!(width >= skip + elems && width.is_power_of_two(), "{offset:#x}: holds the view");
+        }
+        // Inside an element (an RGB32 view 12 bytes past a 16-byte unit), and a view the
+        // buffer's end cuts: no shared texture.
+        assert_eq!(texbuf_window(0x100c, 4, 12, 16, 16 * MB), None);
+        assert_eq!(texbuf_window(16 * MB - 64, 32, 4, 16, 16 * MB), None);
+    }
+
+    /// With the switch, two read-only views in one window name the same texture with their
+    /// own element offsets; writable views keep a texture each. Without it, each view has its own.
+    #[test]
+    fn read_only_views_in_one_window_share_one_texture_with_the_switch() {
+        for window in [false, true] {
+            let mut m = Metal::new().unwrap();
+            m.texbuf_window = window;
+            let region = Region::new(4 * page_size(), None).unwrap();
+            let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+            let heap = m.create_heap(HeapKind::Resource, 8).unwrap();
+            // SAFETY: inside the region.
+            let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+            let words = |i: usize| -> [u64; 3] {
+                // SAFETY: `i` is inside the heap buffer; the GPU is idle.
+                unsafe { heap.buf().contents().as_ptr().cast::<[u64; 3]>().add(i).read_unaligned() }
+            };
+            for (i, (offset, writable)) in [(0x1118usize, false), (0x1228, false), (0x1118, true), (0x1228, true)].into_iter().enumerate() {
+                assert!(m.write_typed_buffer(&heap, i, &buf, at(offset), 64, Format::R32Float, writable));
+            }
+            let skip = |i: usize| words(i)[2] >> 32;
+            assert_eq!(words(0)[1] == words(1)[1], window, "read-only views share a texture only with the switch");
+            assert_ne!(words(2)[1], words(3)[1], "writable views never share");
+            assert_eq!((skip(0), skip(1)), if window { (0x118 / 4, 0x228 / 4) } else { (2, 2) });
+            assert_eq!(words(1)[0], m.gpu_address(&buf, at(0x1228)), "the view's own address");
+        }
+    }
 
     /// A typed view that starts inside a 16-byte unit gets a texture of its own (made from the
     /// multiple of the alignment below it) and its entry says how many elements in the view

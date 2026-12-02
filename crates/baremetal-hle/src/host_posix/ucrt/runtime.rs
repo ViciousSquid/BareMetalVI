@@ -795,7 +795,7 @@ pub extern "system" fn _dupenv_s(buf: *mut *mut u8, len: *mut usize, name: *cons
             }
             return 0;
         };
-        let p = libc::malloc(v.len() + 1).cast::<u8>();
+        let p = super::heap::malloc(v.len() + 1).cast::<u8>();
         if p.is_null() {
             return super::fail(super::ENOMEM);
         }
@@ -908,45 +908,6 @@ extern "system" fn _onexit_atexit(f: usize) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // Rosetta host only: an x86-64 thread entry that leaves through the bridge frame.
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn endthreadex_exits_the_guest_thread_with_its_code() {
-        use crate::host_posix::{
-            CloseHandle, GetExitCodeThread, WAIT_OBJECT_0, WaitForSingleObject, ucrt,
-        };
-
-        #[unsafe(naked)]
-        extern "efiapi" fn start(_end: usize) -> u32 {
-            core::arch::naked_asm!(
-                "sub rsp, 40",
-                "mov rax, rcx",
-                "mov ecx, 0xFEDCBA98",
-                "call rax",
-                "xor eax, eax",
-                "add rsp, 40",
-                "ret",
-            );
-        }
-
-        let export = ucrt::lookup("api-ms-win-crt-runtime-l1-1-0.dll", "_endthreadex").unwrap();
-        let stub = baremetal_loader::native::host_callbacks(&[(export, false)]).unwrap()[0];
-        let handle = _beginthreadex(
-            std::ptr::null(),
-            0,
-            start as *const () as usize,
-            stub as *mut c_void,
-            0,
-            std::ptr::null_mut(),
-        ) as *mut c_void;
-        assert!(!handle.is_null());
-        assert_eq!(WaitForSingleObject(handle, 5000), WAIT_OBJECT_0);
-        let mut code = 0;
-        assert_eq!(GetExitCodeThread(handle, &mut code), 1);
-        assert_eq!(code, 0xFEDC_BA98);
-        assert_eq!(CloseHandle(handle), 1);
-    }
 
     #[test]
     fn the_invalid_parameter_handler_is_swapped_and_errno_set() {

@@ -33,10 +33,108 @@ function kvnum(s, k,   p) {
   if (match(" " s, p)) return substr(" " s, RSTART + length(k) + 2, RLENGTH - length(k) - 2) + 0
   return 0
 }
+BEGIN {
+  ab_terms = split("wall lock_held lock_wait timer_pump sync_probe sync_prepare safe_read mirror prep execute build enc_compute enc_render present gpu_span", ab_keys)
+  ab_unions = split("union_wall cpu_union gpu_union cpu_gpu_overlap", ab_union_keys)
+}
+function ab_value(line, key,   re) {
+  re = " " key "=[0-9]+([.][0-9]+)?"
+  if (match(line, re)) return substr(line, RSTART + length(key) + 2, RLENGTH - length(key) - 2) + 0
+  return ""
+}
+function ab_sort(a, lo, hi,   i, j, pivot, tmp) {
+  i = lo; j = hi; pivot = a[int((lo + hi) / 2)]
+  while (i <= j) {
+    while (a[i] < pivot) i++
+    while (a[j] > pivot) j--
+    if (i <= j) {
+      tmp = a[i]; a[i++] = a[j]; a[j--] = tmp
+    }
+  }
+  if (lo < j) ab_sort(a, lo, j)
+  if (i < hi) ab_sort(a, i, hi)
+}
+function ab_values(p, key, a,   j, n) {
+  n = ab_n[p, key]
+  for (j = 1; j <= n; j++) a[j] = ab_data[p, key, j]
+  if (n > 1) ab_sort(a, 1, n)
+  return n
+}
+function ab_median(a, n) {
+  return (a[int((n + 1) / 2)] + a[int(n / 2) + 1]) / 2
+}
+function ab_report(   p, i, n, key, a, median, p5, k, windows) {
+  if (!ab_phases) return
+  print "-- A/B phases (first 5s excluded from each phase)"
+  for (i = 1; i <= ab_phases; i++) {
+    p = ab_order[i]
+    n = ab_n[p, "wall"]
+    printf "  phase %d: %s\n", p, (ab_label[p] == "" ? "(switch set missing)" : ab_label[p])
+    if (!n) { print "    no settled frames"; continue }
+    for (k = 1; k <= ab_terms; k++) {
+      key = ab_keys[k]
+      n = ab_values(p, key, a)
+      if (!n) continue
+      median = ab_median(a, n)
+      if (key == "wall") {
+        # Nearest-rank fifth percentile of per-frame FPS, the inverse of sorted wall times.
+        p5 = 1000 / a[n - int((n + 19) / 20) + 1]
+        printf "    %d frames, measured wall %.3fs, median frame %.2fms, median FPS %.2f, p5 FPS %.2f, presents/s %.2f\n", n, ab_wall[p] / 1000, median, 1000 / median, p5, 1000 * n / ab_wall[p]
+        printf "    median terms (ms):"
+      } else {
+        printf " %s=%.2f", key, median
+      }
+    }
+    print ""
+    if (ab_union_seen[p]) {
+      windows = ab_n[p, "union_wall"] + 0
+      printf "    complete clock windows %d / %d settled frames (%d incomplete):", windows, ab_n[p, "wall"], ab_union_seen[p] - windows
+      for (k = 1; k <= ab_unions; k++) {
+        key = ab_union_keys[k]
+        n = ab_values(p, key, a)
+        if (n) printf " %s=%.2f", key, ab_median(a, n)
+      }
+      print ""
+    }
+  }
+  print ""
+}
 {
   ts = ""
   if ($0 ~ /^20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]T/) { ts = $1; t = secs(ts); if (!tset) { t0 = t; tset = 1 } tlast = t; nlines++ }
   line = $0
+  if (mode != "kv" && match(line, /ab phase [0-9]+: /)) {
+    abp = substr(line, RSTART + 9, RLENGTH - 11) + 0
+    if (!(abp in ab_label)) ab_order[++ab_phases] = abp
+    ab_label[abp] = substr(line, RSTART + RLENGTH)
+  }
+  if (mode != "kv" && line ~ /frame time: wall=.* ab_settled=1 /) {
+    abp = kvnum(line, "ab_phase")
+    abw = ab_value(line, "wall")
+    if (abp > 0 && abw > 0) {
+      if (!(abp in ab_label)) { ab_order[++ab_phases] = abp; ab_label[abp] = "" }
+      ab_wall[abp] += abw
+      for (abk = 1; abk <= ab_terms; abk++) {
+        abkey = ab_keys[abk]
+        abv = ab_value(line, abkey)
+        if (abv != "") ab_data[abp, abkey, ++ab_n[abp, abkey]] = abv
+      }
+    }
+  }
+  if (mode != "kv" && line ~ /frame time: wall=.* union_settled=1( |$)/) {
+    # Clock fields belong to the earlier window, which can be in a different phase.
+    abp = kvnum(line, "union_phase")
+    if (abp > 0) {
+      ab_union_seen[abp]++
+      if (kvnum(line, "gpu_union_complete") == 1) {
+        for (abk = 1; abk <= ab_unions; abk++) {
+          abkey = ab_union_keys[abk]
+          abv = ab_value(line, abkey)
+          if (abv != "") ab_data[abp, abkey, ++ab_n[abp, abkey]] = abv
+        }
+      }
+    }
+  }
   if (match(line, /frame=[0-9]+/)) {
     f = substr(line, RSTART + 6, RLENGTH - 6) + 0
     if (ts != "" && (line ~ /native draws so far/ || line ~ /frame presented/)) {
@@ -85,6 +183,8 @@ function kvnum(s, k,   p) {
   if (line ~ /shaders translated before the title/) {
     w_tr_seen = 1
     w_cont = kvnum(line, "containers"); w_cached = kvnum(line, "cached")
+    w_has_cached_refused = line ~ / cached_refused=[0-9]+/
+    w_cached_refused = kvnum(line, "cached_refused")
     w_tr = kvnum(line, "translated"); w_ref = kvnum(line, "refused"); w_dmg = kvnum(line, "damaged")
     w_tr_s = kvnum(line, "secs")
   }
@@ -169,11 +269,6 @@ function kvnum(s, k,   p) {
     x = norm(x); drop[x]++
   }
   if (line ~ /unhandled exception/) { exc = line; excf = curframe; exct = lastt - t0 }
-  # BAREMETAL_TRACE_SPIN (#9): a title thread found spinning in a known endless loop.
-  if (line ~ /spin: thread [0-9]+ in /) {
-    if (!nspin) { spin = line; sub(/.*spin: /, "", spin); sub(/ \(title image.*/, "", spin); spinf = curframe; spint = lastt - t0 }
-    nspin++
-  }
   # The host fatal-signal line (app::log_fatal_signals, #392): written straight to stderr with no
   # timestamp, before the process dies by the fault. It names what the exit status alone cannot.
   if (line ~ /baremetal: fatal signal / && fatal == "") { fatal = line; fatalf = curframe; fatalt = lastt - t0 }
@@ -202,8 +297,6 @@ function kvnum(s, k,   p) {
     world = substr(line, RSTART + 6, RLENGTH - 6)
     if (ts != "") world_t = sprintf("%.1f", t - t0)
   }
-  if (line ~ /profile at [0-9.]+s:/) { np = 0; prof = line }
-  else if (line ~ /[ ]profile .* calls [0-9]+ total/) { np++; pl[np] = line }
 }
 function top(arr, n, outn, idx,   i, j, best, bi, used) { # selection sort of arr[1..n] indices by value
   for (i = 1; i <= outn && i <= n; i++) {
@@ -236,7 +329,6 @@ function metrics(   i, k, w, nw, v, r, u, kd, d, end) { # the --compare rows, on
   }
   emit("row", "first world frame", world == "" ? "-" : world)
   if (world_t != "") emit("row", "first world frame (s)", world_t)
-  emit("row", "spinning threads", nspin + 0)
   emit("row", "first binds", nbind + 0)
   emit("row", "prewarm shaders", pre_n + 0)
   emit("row", "prewarm DXIL MB", pre_mb + 0)
@@ -273,11 +365,13 @@ END {
 
   printf "== %s\n", file
   printf "lines %d, log span %.1fs, last frame %d\n\n", nlines, tlast - t0, curframe
+  ab_report()
 
   if (w_off || w_tr_seen || w_cp_seen || n >= 1 || world != "") {
     print "-- startup / warm-up"
     if (w_off) print "  prewarm before title:   disabled (BAREMETAL_PREWARM_FIRST=0)"
     if (w_tr_seen) printf "  translate before title: %ds (%d containers: %d cached, %d translated, %d refused, %d damaged)\n", w_tr_s, w_cont, w_cached, w_tr, w_ref, w_dmg
+    if (w_has_cached_refused) printf "  cached shader results:  %d translated, %d refused\n", w_cached - w_cached_refused, w_cached_refused
     if (w_cp_seen) {
       if (w_has_cache) printf "  compute before title:   %ds (%d shaders: %d made, %d failed; conversions %d hit / %d miss, archive %d hit / %d miss)\n", w_cp_s, w_sh, w_made, w_fail, w_ch, w_cm, w_ah, w_am
       else printf "  compute before title:   %ds (%d shaders: %d made, %d failed)\n", w_cp_s, w_sh, w_made, w_fail
@@ -393,15 +487,9 @@ END {
   print "-- how it ended"
   if (exc != "") printf "  %s\n  (at +%.1fs, frame~%d)\n", substr(exc, 1, 120), exct, excf
   if (fatal != "") printf "  %s\n  (at +%.1fs, frame~%d)\n", substr(fatal, 1, 120), fatalt, fatalf
-  if (nspin) printf "  spinning thread (BAREMETAL_TRACE_SPIN): %s, first at +%.1fs, frame~%d (%d spinners)\n", spin, spint, spinf, nspin
   for (i = 1; i <= nend && i <= 3; i++) print "  " endl[i]
   if (exc == "" && fatal == "" && !nend) print "  no unhandled exception, fatal-signal or watchdog line (killed by --seconds or clean exit)"
   printf "  last frame reached: %d\n\n", curframe
-
-  if (prof != "") {
-    print "-- BAREMETAL_PROFILE (last dump: " substr(prof, index(prof, "profile at"), 40) ")"
-    for (i = 1; i <= np && i <= 10; i++) { x = pl[i]; sub(/^[^ ]+ +[A-Z]+ +[^ ]+ +/, "", x); print "  " substr(x, 1, 140) }
-  }
 }'
 }
 
@@ -494,12 +582,9 @@ metal: command buffer failed: NSError { code: 2, "Caused GPU Hang Error (0000000
 @ESC@[2m2026-01-01T00:00:03.500000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_hle::host_posix::coreaudio: no audio device: sound is mixed and dropped error=AudioQueueStart failed with OSStatus 2003329396
 @ESC@[2m2026-01-01T00:00:04.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_hle::host_posix::wasapi::spatial: WASAPI: spatial audio stream activated static_mask=6
 @ESC@[2m2026-01-01T00:00:04.500000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_hle::host_posix::wasapi: WASAPI: render client released frames in the last second frames=48000
-@ESC@[2m2026-01-01T00:00:04.000000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_hle::x: profile at 4.0s: 1 methods
-@ESC@[2m2026-01-01T00:00:04.000100Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_hle::x: profile k!f0x1 calls 3 total 9.0 ms max 4.00 ms
 @ESC@[2m2026-01-01T00:00:05.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::host: submit timing: lists=2 cmds=17 prep=1.5ms encode_commit=0.3ms total=1.8ms
 @ESC@[2m2026-01-01T00:00:05.100000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::host: submit timing: lists=1 cmds=9 prep=2.5ms encode_commit=0.5ms total=3.0ms
 @ESC@[2m2026-01-01T00:00:05.200000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::textures: unmapped levels: 12.0MB in 3 levels of 2 textures (f28=10.0MB f45=2.0MB)
-@ESC@[2m2026-01-01T00:00:05.300000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_loader::native::dump: spin: thread 42 in the object lookup (title image+0x10..0x20) for 5 samples of 1000 ms, 5.3 s into the run (1 so far): thread 42: in title code, title image+ [10]
 @ESC@[2m2026-01-01T00:00:05.300000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::glue: pending queue work or incomplete fence: ["queue 0x1: 2 held, head for 2.0s, waits []"]
 @ESC@[2m2026-01-01T00:00:05.400000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::silent: silent: root-view compute aa slot=2 class=unmapped n=3 uses=12 first=0x1000
 @ESC@[2m2026-01-01T00:00:05.500000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::silent: silent: null n=9 keys=2 (address 0, often set on purpose)
@@ -508,18 +593,31 @@ metal: command buffer failed: NSError { code: 2, "Caused GPU Hang Error (0000000
 @ESC@[2m2026-01-01T00:00:08.000000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::cpu_watch: host CPU is busy with other work; loading and frame rate will be slower frame=128 other_cores=12.2 self_cores=2.1 metal_compile_cores=0.3 host_busy_pct=81 logical_cores=18 load_1m=7.4
 baremetal: unhandled exception 0xc0000005 at image+0x1234 [0]
 baremetal: fatal signal 11 (code 1) at address 0x7ff8deadbeef
+baremetal_metal::frame_time: frame time: wall=999.0 prep=999.0
+@ESC@[33mWARN@ESC@[0m baremetal_gpu::native::ab: ab phase 1: BAREMETAL_PLAIN_READS=0
+baremetal_metal::frame_time: frame time: wall=800.0 ab_phase=1 ab_settled=0 prep=800.0
+baremetal_metal::frame_time: frame time: wall=50.0 ab_phase=1 ab_settled=1 prep=2.0
+baremetal_metal::frame_time: frame time: wall=20.0 ab_phase=1 ab_settled=1 prep=0.0
+baremetal_gpu::native::ab: ab phase 2: BAREMETAL_PLAIN_READS=1
+baremetal_metal::frame_time: frame time: wall=100.0 ab_phase=2 ab_settled=1 prep=4.0 union_lag=2 union_wall=50.0 cpu_union=32.0 gpu_union=24.0 cpu_gpu_overlap=9.0 gpu_union_complete=1 union_phase=1 union_settled=1
+baremetal_gpu::native::ab: ab phase 3: BAREMETAL_PLAIN_READS=0
+baremetal_metal::frame_time: frame time: wall=900.0 ab_phase=3 ab_settled=0 prep=900.0 union_lag=2 union_wall=20.0 cpu_union=9.0 gpu_union=1.0 cpu_gpu_overlap=0.0 gpu_union_complete=0 union_phase=1 union_settled=1
 LOG
   out=$(summarise "$f")
   sed "s/@ESC@/${esc}/g" > "$f2" <<'LOG2'
 # fake header
-@ESC@[2m2026-01-01T00:00:00.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal::warm: shaders translated before the title containers=21544 cached=21159 translated=0 refused=385 damaged=0 secs=2
+@ESC@[2m2026-01-01T00:00:00.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal::warm: shaders translated before the title containers=21544 cached=21159 cached_refused=200 translated=0 refused=385 damaged=0 secs=2
 @ESC@[2m2026-01-01T00:00:02.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal::warm: compute pipelines made before the title; starting it shaders=871 made=864 failed=7 conversions_hit=864 conversions_miss=0 archive_hit=864 archive_miss=0 secs=5 total_secs=7
 @ESC@[2m2026-01-01T00:00:09.500000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::capture: the world's first frame (BAREMETAL_CAPTURE_WORLD counts from it) frame=120 draws=2048
 LOG2
+  warm_out=$(summarise "$f2")
   cmp=$(compare "$f" "$f2")
   rm -f "$f" "$f2"
   chk() { printf '%s\n' "$out" | grep -q -- "$1" || { echo "self-test FAIL: missing '$1'"; ok=0; }; }
   chk 'translate before title: 180s (21544 containers: 12607 cached, 8552 translated, 385 refused, 0 damaged)'
+  printf '%s\n' "$warm_out" | grep -q 'cached shader results:  20959 translated, 200 refused' || { echo "self-test FAIL: cached shader results"; ok=0; }
+  chk 'complete clock windows 1 / 2 settled frames (1 incomplete): union_wall=50.00 cpu_union=32.00 gpu_union=24.00 cpu_gpu_overlap=9.00'
+  chk 'presents/s 28.57'
   chk 'compute before title:   131s (871 shaders: 864 made, 7 failed; conversions 800 hit / 64 miss, archive 790 hit / 74 miss)'
   chk 'warm-up total:          311s'
   chk 'first world frame:      +2.5s (frame 120)'
@@ -530,9 +628,8 @@ LOG2
   printf '%s\n' "$cmp" | grep -q 'warm-up total (s).*311.*7.*-304' || { echo "self-test FAIL: compare warm-up total"; ok=0; }
   chk '32.0 fps'; chk '12.50 ms  frame=100 stage="pixel"'; chk '2 .*indirect execution dropped'
   chk 'Hang=1'; chk 'unhandled exception 0xc0000005 at image+0x1234'; chk 'last frame reached: 128'
-  chk 'spinning thread (BAREMETAL_TRACE_SPIN): thread 42 in the object lookup, first at +5.3s, frame~128 (1 spinners)'
   chk '1 .*pending queue work or incomplete fence'
-  chk 'calls 3 total 9.0 ms'; chk '1  translation: code at H: a thing'
+  chk '1  translation: code at H: a thing'
   chk 'prewarm: 8192 shaders, 31 MB of DXIL, from t=+3.0s to t=+3.0s'
   chk 'slow translations (20 ms or more): 2, total 82.9 s; slowest 10:'
   chk '82912 ms  hash=0123456789abcdef stage=Ms size=250000'; chk '25 ms  hash=fedcba9876543210 stage=refused size=1000'
@@ -550,6 +647,13 @@ LOG2
   chk '       2  table-view compute bb slot=1 class=entry$'
   chk 'busy with other work: 1 lines'
   chk 't=+8.0s frame~128 other_cores=12.2 host_busy_pct=81'
+  chk 'phase 1: BAREMETAL_PLAIN_READS=0'
+  chk '2 frames, measured wall 0.070s, median frame 35.00ms, median FPS 28.57, p5 FPS 20.00'
+  chk 'median terms (ms): prep=1.00'
+  chk 'phase 2: BAREMETAL_PLAIN_READS=1'
+  chk '1 frames, measured wall 0.100s, median frame 100.00ms, median FPS 10.00, p5 FPS 10.00'
+  chk 'phase 3: BAREMETAL_PLAIN_READS=0'
+  chk 'no settled frames'
   [ "$ok" = 1 ] && echo "self-test ok" || { printf '%s\n' "$out"; exit 1; }
 }
 

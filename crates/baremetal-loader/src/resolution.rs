@@ -34,7 +34,8 @@
 //!   but it is left out here: at 0.5 on Series S FidelityFX's jitter phase
 //!   count came back 0 and the title divided by it (+0x28f03e8).
 //! - **Upscaler.** `BAREMETAL_UPSCALER=<kind>` makes the picker return
-//!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX.
+//!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX. `9-check`
+//!   is 7 with MetalFX run beside it and compared (#745, the native host).
 // Ported from avatarmanz/baremetal-7900XTX (crates/baremetal-loader/src/resolution.rs,
 // commit e151e71 and its follow-up for the back buffer pool check), GPL-3.0-or-later.
 
@@ -59,7 +60,7 @@ pub const MODES: [(u32, u32); 5] = [
 /// `BAREMETAL_OUTPUT=<w>x<h>`: one of [`MODES`]. `None` if unset or not one
 /// (said why).
 pub fn asked_output() -> Option<(u32, u32)> {
-    let spec = std::env::var("BAREMETAL_OUTPUT").ok()?;
+    let spec = baremetal_core::switches::OUTPUT.var().ok()?;
     let size = parse_output(&spec);
     if size.is_none() {
         eprintln!(
@@ -81,7 +82,7 @@ pub fn parse_output(spec: &str) -> Option<(u32, u32)> {
 /// (+0x94, max(2/3, scale)) stays at 2/3. `None` if unset or out of range
 /// (said why).
 pub fn asked_render_scale() -> Option<f32> {
-    let spec = std::env::var("BAREMETAL_RENDER_SCALE").ok()?;
+    let spec = baremetal_core::switches::RENDER_SCALE.var().ok()?;
     let scale = parse_render_scale(&spec);
     if scale.is_none() {
         eprintln!("baremetal: BAREMETAL_RENDER_SCALE={spec}: expected 0.5 to 1.0");
@@ -96,20 +97,24 @@ pub fn parse_render_scale(spec: &str) -> Option<f32> {
         .filter(|s| (0.5..=1.0).contains(s))
 }
 
-/// `BAREMETAL_UPSCALER=<kind>`: 6 (the title's own) or 7 (FidelityFX).
+/// `BAREMETAL_UPSCALER=<kind>`: 6 (the title's own) or 7 (FidelityFX); `9` and `9-check` are 7.
 pub fn asked_upscaler() -> Option<u32> {
-    let spec = std::env::var("BAREMETAL_UPSCALER").ok()?;
-    let kind = spec
-        .trim()
-        .parse::<u32>()
-        .ok()
-        .filter(|k| matches!(k, 6 | 7));
+    let spec = baremetal_core::switches::UPSCALER.var().ok()?;
+    let kind = upscaler_kind(&spec);
     if kind.is_none() {
         eprintln!(
-            "baremetal: BAREMETAL_UPSCALER={spec}: expected 6 (the title's own) or 7 (FidelityFX)"
+            "baremetal: BAREMETAL_UPSCALER={spec}: expected 6 (the title's own), 7 (FidelityFX), 9 or 9-check"
         );
     }
     kind
+}
+
+/// The kind the title's picker returns for `BAREMETAL_UPSCALER=spec`: FidelityFX for MetalFX's
+/// upscale and check, which run after it (#745).
+fn upscaler_kind(spec: &str) -> Option<u32> {
+    let spec = spec.trim();
+    let kind = if matches!(spec, "9" | "9-check") { Some(7) } else { spec.parse().ok() };
+    kind.filter(|k| matches!(k, 6 | 7))
 }
 
 /// A place to change: its offset in the image and the bytes there
@@ -340,39 +345,68 @@ pub unsafe fn write_together(base: usize, size: usize, parts: &[(&Site, &[u8])])
     Patched::Done
 }
 
+/// Resolution switches read once, before the native launch opens the image.
+pub struct Requested {
+    output: Option<(u32, u32)>,
+    render_scale: Option<f32>,
+    upscaler: Option<u32>,
+}
+
+impl Requested {
+    pub fn from_switches() -> Self {
+        Self {
+            output: asked_output(),
+            render_scale: asked_render_scale(),
+            upscaler: asked_upscaler(),
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn groups(self) -> Vec<(Group, String)> {
+        let mut asked = Vec::new();
+        // The pool check and resized output must agree.
+        if let Some((w, h)) = self.output {
+            let mut group = vec![(&OUTPUT, output_code(w, h))];
+            if (w, h) != (3840, 2160) {
+                group.push((&POOL_CHECK, pool_check_code()));
+            }
+            asked.push((group, format!("{w}x{h}")));
+        }
+        if let Some(s) = self.render_scale {
+            asked.push((vec![(&OWN_SCALE, own_scale_code(s))], format!("{s}")));
+        }
+        if let Some(kind) = self.upscaler {
+            asked.push((
+                vec![(&PICKER, picker_code(kind))],
+                format!("returns {kind}"),
+            ));
+        }
+        asked
+    }
+}
+
 /// Sites written together, each with its replacement.
 #[cfg(any(windows, target_os = "macos"))]
 type Group = Vec<(&'static Site, Vec<u8>)>;
 
-/// Applies what the switches ask for; a line each in the log and on
-/// standard output.
+/// Applies the switches for the offline patcher.
+///
+/// # Safety
+/// The image of `size` bytes at `base` stays mapped and writable. No thread runs its code yet.
+#[cfg(any(windows, target_os = "macos"))]
+pub unsafe fn apply_asked(base: usize, size: usize) {
+    // SAFETY: the caller's promise.
+    unsafe { apply_requested(base, size, Requested::from_switches()) };
+}
+
+/// Applies the native launch's validated request and logs each patch result.
 ///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
 /// code yet. On macOS it must still be writable, before `NativeImage::finalize`.
 #[cfg(any(windows, target_os = "macos"))]
-pub unsafe fn apply_asked(base: usize, size: usize) {
-    // Sites that only make sense together go in one group, written all or
-    // none: a smaller output with the pool check left in stops the title,
-    // and the check gone without a smaller output is pointless.
-    let mut asked: Vec<(Group, String)> = Vec::new();
-    if let Some((w, h)) = asked_output() {
-        let mut group = vec![(&OUTPUT, output_code(w, h))];
-        if (w, h) != (3840, 2160) {
-            group.push((&POOL_CHECK, pool_check_code()));
-        }
-        asked.push((group, format!("{w}x{h}")));
-    }
-    if let Some(s) = asked_render_scale() {
-        asked.push((vec![(&OWN_SCALE, own_scale_code(s))], format!("{s}")));
-    }
-    if let Some(kind) = asked_upscaler() {
-        asked.push((
-            vec![(&PICKER, picker_code(kind))],
-            format!("returns {kind}"),
-        ));
-    }
-    for (group, value) in asked {
+pub unsafe fn apply_requested(base: usize, size: usize, asked: Requested) {
+    for (group, value) in asked.groups() {
         let parts: Vec<(&Site, &[u8])> = group.iter().map(|(s, c)| (*s, c.as_slice())).collect();
         // SAFETY: the caller's promise.
         let done = unsafe { write_together(base, size, &parts) };
@@ -400,6 +434,18 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The MetalFX check (#745) runs the title's FidelityFX; other values are refused.
+    #[test]
+    fn the_metalfx_check_picks_fidelityfx() {
+        assert_eq!(upscaler_kind("6"), Some(6));
+        assert_eq!(upscaler_kind(" 7 "), Some(7));
+        assert_eq!(upscaler_kind("9-check"), Some(7));
+        assert_eq!(upscaler_kind("9"), Some(7));
+        for other in ["8", "99", "9check", "check", ""] {
+            assert_eq!(upscaler_kind(other), None, "{other}");
+        }
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

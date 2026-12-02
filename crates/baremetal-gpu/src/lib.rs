@@ -22,7 +22,6 @@ mod bindless;
 mod capture;
 pub mod clock;
 #[cfg(windows)]
-#[cfg(windows)]
 mod composite;
 #[cfg(windows)]
 mod compute;
@@ -96,9 +95,11 @@ pub use baremetal_metal::gfx::stop_gpu;
 #[cfg(target_os = "macos")]
 pub use baremetal_metal::save_pipeline_archives;
 
-/// The window's visibility, for its presents (`baremetal_metal::present::set_window_hidden`).
+/// Window presentation signals shared with the native AppKit host.
 #[cfg(target_os = "macos")]
-pub use baremetal_metal::present::set_window_hidden;
+pub use baremetal_metal::present::{
+    first_window_drawable_presented, set_window_hidden, watch_first_window_drawable,
+};
 #[cfg(windows)]
 pub use watch::{
     Writing as KernelWrite, fault_tracking, title_memory_aliased, title_memory_remapped,

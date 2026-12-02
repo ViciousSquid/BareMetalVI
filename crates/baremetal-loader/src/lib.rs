@@ -22,7 +22,7 @@
 //!    on, pass every thread start and end on to the attached images.
 //!
 //! On macOS there is no Windows loader: [`native`] maps, relocates and binds
-//! the image itself and runs it under Rosetta, with no Wine.
+//! the image itself and runs its recompiled arm64 code, with no Wine.
 
 #[cfg(windows)]
 mod crash;
@@ -33,7 +33,6 @@ pub mod prepare;
 pub(crate) mod publish;
 pub mod resolve;
 pub mod resolution;
-pub mod rosetta_loops;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stacks;
 #[cfg(windows)]
@@ -72,3 +71,6 @@ pub const DLL_PROCESS_DETACH: u32 = 0;
 pub const DLL_THREAD_ATTACH: u32 = 2;
 /// `DLL_THREAD_DETACH`.
 pub const DLL_THREAD_DETACH: u32 = 3;
+
+#[cfg(test)]
+mod switch_rules_tests;
