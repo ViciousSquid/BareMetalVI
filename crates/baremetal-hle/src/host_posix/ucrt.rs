@@ -187,8 +187,8 @@ macro_rules! exports {
     };
 }
 
-/// As [`exports!`], for `extern "efiapi"` functions: each is declared to the
-/// bridge when looked up.
+/// As [`exports!`], for `extern "efiapi"` functions (the runtime reads where their
+/// floats are from their signatures, `crate::abi`).
 macro_rules! exports64 {
     ($vis:vis fn $lookup:ident; $($name:ident),* $(,)?; $($alias:literal => $f:ident),* $(,)?) => {
         $vis fn $lookup(name: &str) -> Option<usize> {
@@ -197,7 +197,6 @@ macro_rules! exports64 {
                 $($alias => crate::fn_addr!($f),)*
                 _ => return None,
             };
-            crate::title::declare_win64(address);
             Some(address)
         }
     };
@@ -302,7 +301,7 @@ mod tests {
 
     #[test]
     fn every_ucrt_import_of_a_dry_run_is_served() {
-        let Some(list) = std::env::var_os("BAREMETAL_UCRT_IMPORTS") else {
+        let Some(list) = baremetal_core::switches::UCRT_IMPORTS.var_os() else {
             return;
         };
         let text = std::fs::read_to_string(list).unwrap();

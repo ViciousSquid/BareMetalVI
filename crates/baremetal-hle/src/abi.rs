@@ -239,7 +239,7 @@ pub use derived::{declared, declared_at, note, record, sig_of, symbol_at, symbol
 #[cfg(target_arch = "aarch64")]
 pub const METHOD_SIG: &str = "iiiiiiiiiiiiiiii>i";
 
-/// Elsewhere the address is all there is (x86-64 hosts need no signature).
+/// Elsewhere the address is all there is (the Windows host needs no signature).
 #[cfg(not(target_arch = "aarch64"))]
 #[inline]
 pub fn note(_file: &str, _name: &str, address: usize) -> usize {
@@ -303,7 +303,7 @@ mod tests {
     #[test]
     fn every_served_import_of_a_dry_run_has_a_signature() {
         use baremetal_loader::{ImportResolver, Resolution};
-        let Some(list) = std::env::var_os("BAREMETAL_IMPORTS") else {
+        let Some(list) = baremetal_core::switches::IMPORTS.var_os() else {
             return;
         };
         let text = std::fs::read_to_string(list).unwrap();

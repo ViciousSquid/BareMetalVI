@@ -84,6 +84,7 @@ impl HostPolicy {
 
 /// The host's own `name` from the System32 DLL `dll`: what a title import
 /// of it is bound to when we do not override it.
+#[cfg(windows)]
 pub(crate) fn function(dll: &str, name: &str) -> Option<usize> {
     let name = ImportSymbol::Name {
         hint: 0,
@@ -155,7 +156,7 @@ mod imp {
             CreateThread, INFINITE, Sleep, WaitForSingleObject,
         };
 
-        const CHILD: &str = "BAREMETAL_HOST_LOCK_CHILD";
+        const CHILD: &str = baremetal_core::switches::HOST_LOCK_CHILD.name;
         static ARMED: AtomicBool = AtomicBool::new(false);
         static IN_ATTACH: AtomicBool = AtomicBool::new(false);
         static STARTED: AtomicBool = AtomicBool::new(false);

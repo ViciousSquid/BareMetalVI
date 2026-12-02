@@ -19,12 +19,13 @@ mod host_posix;
 pub mod modules;
 pub(crate) mod title;
 /// The arm64 host's side: threads, imports, objects and callbacks for recompiled title code.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(target_os = "macos")]
 pub use title::arm64;
 /// What the native macOS run path needs of the POSIX host: the drive table.
 #[cfg(target_os = "macos")]
 pub mod posix {
     pub use crate::host_posix::files::{mount, mount_at};
+    pub use crate::host_posix::set_windowed_mute;
     pub use crate::host_posix::ucrt::set_command_line;
 
     /// Signals a title event handle (what a fence completion does for `SetEventOnCompletion`).
@@ -170,3 +171,6 @@ mod tests {
         assert_eq!(r.classify("rpcrt4.dll", &name("RpcServerRegisterIf")), None);
     }
 }
+
+#[cfg(test)]
+mod switch_rules_tests;

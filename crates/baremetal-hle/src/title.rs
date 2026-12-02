@@ -1,45 +1,31 @@
 //! The two crossings between our runtime and title code that need care on
-//! the native macOS path (title code is Windows x64 with GS = the TEB; ours
-//! is System V with GS = the host's TSD). On Windows and Wine both are
-//! plain calls and nothing here does anything.
+//! the native macOS path (title code is recompiled Windows x64 code; ours is
+//! native arm64). On Windows and Wine both are plain calls and nothing here
+//! does anything.
 //!
 //! * [`expose`]: an object (first word = method table) is being handed to
-//!   the title. On macOS x86-64 its table word is replaced by a bridged copy
-//!   (every slot a bridge stub). `this` stays the object's address, so our
-//!   methods find their state as before; the cost is that Rust code must
-//!   not call the object's methods through the table word afterwards (ours
-//!   never does outside tests, which never expose).
+//!   the title. On macOS its table word is replaced by a copy whose slots
+//!   lifted code can call. `this` stays the object's address, so our methods
+//!   find their state as before. Rust unit tests that call methods directly
+//!   through their tables run without a mapped title.
 //! * [`call`]: calls a callback pointer the title gave us. If it points into
 //!   a mapped title image it goes through `call_win64`; a function of ours
 //!   (a Rust callback, as tests and internal completions use) is called
 //!   directly.
 //!
-//! On macOS two hosts implement them: under Rosetta (x86-64) the GS-swapping
-//! bridge of `baremetal_loader::native`; in an arm64 process (the recompiled
-//! title, `baremetal-rt`) the `arm64` module below, where title code is lifted
-//! C and a crossing is a runtime import thunk or `rt_call_guest`.
+//! On macOS the `arm64` module below implements them: title code is lifted C
+//! (`baremetal-rt`) and a crossing is a runtime import thunk or `rt_call_guest`.
 
 /// Gives the object at `this`, whose first word is a method table of `len`
 /// slots, a table the title can call. Idempotent.
 ///
 /// # Safety
-/// `this` is a live object of ours, writable, with such a first word.
+/// `this` is a live object of ours whose first word is such a table pointer, kept in an
+/// `AtomicPtr` (or inside an `UnsafeCell`): the store goes through a shared pointer and may race
+/// other threads' reads.
 #[inline]
 pub unsafe fn expose<T>(this: *const T, len: usize, area: &'static str) -> *const T {
-    // Unit tests call our methods straight through the object's table. One test maps an image
-    // (`kernel::tests::native_module_paths_main_exports_dbghelp_and_callers`), and while it is
-    // mapped the objects that tests running beside it make would get a bridged table, whose
-    // stubs crash when a test calls them directly (#148).
-    if cfg!(test) {
-        let _ = (len, area);
-        return this;
-    }
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    // SAFETY: forwarded.
-    unsafe {
-        baremetal_loader::native::expose_object(this.cast(), len, area)
-    };
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(target_os = "macos")]
     // SAFETY: forwarded.
     unsafe {
         arm64::expose_object(this.cast(), len, area)
@@ -72,23 +58,13 @@ pub unsafe fn call(f: usize, args: &[u64]) -> u64 {
     }
 }
 
-// The crossings, one name per operation, implemented by the host the process is.
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-pub(crate) use baremetal_loader::native::{
-    call_win64, declare_direct, declare_win64, host_callbacks, is_title_code,
-};
-/// A callable entry for the host function at `address`, as the binder would put in an IAT slot.
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-pub(crate) fn stub_for(address: usize) -> Option<usize> {
-    baremetal_loader::native::bridge::stub_for(address).ok()
-}
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) use arm64::{call_win64, declare_win64, host_callbacks, is_title_code, stub_for};
+#[cfg(target_os = "macos")]
+pub(crate) use arm64::{call_win64, host_callbacks, is_title_code, stub_for};
 
 /// The arm64 host: title code is recompiled (`baremetal-rt`) and runs in this process. There is no GS
 /// to swap and no argument remapping in a bridge stub: the runtime marshals a lifted call into one of
 /// our functions from its signature string ([`crate::abi`]), and enters lifted code with `rt_call_guest`.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(target_os = "macos")]
 pub mod arm64 {
     use std::cell::Cell;
     use std::collections::{HashMap, HashSet};
@@ -117,7 +93,7 @@ pub mod arm64 {
                 block.add(teb::OFF_STACK_LIMIT).cast::<usize>().read(),
             )
         };
-        // SAFETY: the loader's TEB and its leaked guest stack live as long as the thread.
+        // SAFETY: the loader owns both the TEB and the guest stack until thread teardown.
         unsafe { baremetal_rt::thread_init(block, lo as *mut u8, hi as *mut u8) };
         ATTACHED.set(true);
     }
@@ -186,9 +162,27 @@ pub mod arm64 {
         }
     }
 
-    /// `RaiseException(rcx: code, edx: flags, r8d: count, r9: arguments)`: dispatches the exception from the
-    /// caller's context. Ends in a landing pad or the unhandled path; a handler that continues execution of
-    /// a software exception is not supported (the dispatcher resumes at landing pads only).
+    /// Dispatch a software exception from a raw import. If a handler continues at the
+    /// return address, reload the edited registers when the lifted caller returns.
+    ///
+    /// # Safety
+    /// `cpu` points to the live state of a lifted import call.
+    unsafe fn dispatch_software_exception(cpu: *mut Cpu, mut ctx: Context, mut rec: ExceptionRecord) {
+        // SAFETY: the context and record live through dispatch. Handlers can call back into the guest.
+        if unsafe { baremetal_loader::native::seh::raise_record_continuable(&raw mut ctx, &raw mut rec) } {
+            // SAFETY: the handler returned, and the raw import still owns this Cpu.
+            let cpu = unsafe { &mut *cpu };
+            cpu.r = ctx.gpr;
+            // The import bridge adds eight bytes when it returns to the caller.
+            cpu.r[reg::RSP] = cpu.r[reg::RSP].wrapping_sub(8);
+            for (i, x) in cpu.x.iter_mut().enumerate() {
+                *x = *ctx.xmm(i);
+            }
+        }
+    }
+
+    /// `RaiseException(rcx: code, edx: flags, r8d: count, r9: arguments)`: dispatches the exception
+    /// from the caller's context. A handler can continue at the return address.
     ///
     /// # Safety
     /// Called by the runtime with the `Cpu` of a lifted call.
@@ -198,7 +192,7 @@ pub mod arm64 {
             let c = &*cpu;
             let rsp = c.r[reg::RSP];
             let ret = (rsp as *const u64).read_unaligned();
-            let mut ctx = context_of(c, ret, rsp + 8);
+            let ctx = context_of(c, ret, rsp + 8);
             let mut rec = ExceptionRecord::new(c.r[reg::RCX] as u32, c.r[reg::RDX] as u32, ret as usize);
             let count = (c.r[reg::R8] as usize).min(15);
             rec.number_parameters = count as u32;
@@ -206,8 +200,7 @@ pub mod arm64 {
             if !args.is_null() {
                 std::ptr::copy_nonoverlapping(args, rec.information.as_mut_ptr(), count);
             }
-            // A handler that continues a software exception returns to the caller.
-            baremetal_loader::native::seh::raise_record_continuable(&raw mut ctx, &raw mut rec);
+            dispatch_software_exception(cpu, ctx, rec);
         }
     }
 
@@ -222,9 +215,9 @@ pub mod arm64 {
             let c = &*cpu;
             let rsp = c.r[reg::RSP];
             let ret = (rsp as *const u64).read_unaligned();
-            let mut ctx = context_of(c, ret, rsp + 8);
-            let mut rec = ExceptionRecord::new(seh_context::EXCEPTION_BREAKPOINT, 0, ret as usize);
-            baremetal_loader::native::seh::raise_record_continuable(&raw mut ctx, &raw mut rec);
+            let ctx = context_of(c, ret, rsp + 8);
+            let rec = ExceptionRecord::new(seh_context::EXCEPTION_BREAKPOINT, 0, ret as usize);
+            dispatch_software_exception(cpu, ctx, rec);
         }
     }
 
@@ -234,7 +227,7 @@ pub mod arm64 {
         for (i, x) in xmm.iter_mut().enumerate() {
             *x = *ctx.xmm(i);
         }
-        if std::env::var_os("BAREMETAL_TRACE_RESUME").is_some() {
+        if baremetal_core::switches::TRACE_RESUME.on() {
             eprintln!("resume rip {:#x} ret {:#x} rsp {:#x}", ctx.rip, ret, ctx.gpr[4]);
         }
         // SAFETY: an unwound context at a landing pad, per the loader.
@@ -341,9 +334,6 @@ pub mod arm64 {
         baremetal_rt::contains(address as u64)
             || baremetal_loader::native::guest::is_title_code(address)
     }
-
-    /// Floats need no declaring here: the signature says where they are.
-    pub fn declare_win64(_address: usize) {}
 
     /// The default signature of a host function with none recorded or declared: the Windows integer arguments.
     const DEFAULT_SIG: &str = abi::METHOD_SIG;
@@ -528,10 +518,10 @@ pub mod arm64 {
 
     /// Entry points for host functions the title calls through pointers it was handed (the methods of a
     /// COM object), one per target in the same order. Same thunks as everywhere else.
-    pub fn host_callbacks(targets: &[(usize, bool)]) -> std::io::Result<Vec<usize>> {
+    pub fn host_callbacks(targets: &[usize]) -> std::io::Result<Vec<usize>> {
         targets
             .iter()
-            .map(|&(target, _)| {
+            .map(|&target| {
                 stub_for(target)
                     .ok_or_else(|| std::io::Error::other("no import thunk for a method"))
             })
@@ -613,13 +603,17 @@ pub mod arm64 {
     /// does nothing before an image is loaded.
     ///
     /// # Safety
-    /// `this` is a live object of ours whose first word is such a table pointer, in writable memory.
+    /// `this` is a live object of ours whose first word is such a table pointer, kept in an `AtomicPtr`
+    /// (or inside an `UnsafeCell`): the store here goes through a shared pointer and may race other
+    /// threads' reads.
     pub unsafe fn expose_object(this: *const (), len: usize, area: &'static str) {
         use std::sync::atomic::{AtomicPtr, Ordering};
         if !baremetal_rt::is_loaded() {
             return;
         }
-        // SAFETY: the first word is a pointer-sized table pointer.
+        // SAFETY: the caller's word is an `AtomicPtr<*const ()>` by contract (all exposed objects:
+        // `baremetal_gpu::object::Object`, `xgameruntime::Object`, GameInput's `Object`/`Device`/
+        // `Reading`, `xg::Computer` and `audio::Acp`).
         let word = unsafe { &*this.cast::<AtomicPtr<*const ()>>() };
         let raw = word.load(Ordering::Acquire).cast_const();
         if is_bridged(raw) {
@@ -638,13 +632,50 @@ pub mod arm64 {
             is_bridged,
             copy_of: bridged_copy_of,
             expose: expose_object,
-            declare_win64,
         }
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn continued_raise_exception_applies_register_edits() {
+            use baremetal_loader::native::seh::{self, Handler};
+            use seh_context::{
+                EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, ExceptionPointers,
+            };
+
+            const CODE: u32 = 0x406d_1388;
+            const SIMD: [u8; 16] = [0x26; 16];
+            extern "C" fn edit(ptrs: *mut ExceptionPointers) -> i32 {
+                // SAFETY: the test registers this as a vectored handler, which gets live pointers.
+                let ptrs = unsafe { &mut *ptrs };
+                if unsafe { (*ptrs.record).code } != CODE {
+                    return EXCEPTION_CONTINUE_SEARCH;
+                }
+                // SAFETY: the context belongs to the active exception.
+                let ctx = unsafe { &mut *ptrs.context };
+                ctx.gpr[reg::RAX] = 42;
+                ctx.gpr[reg::RSP] += 8;
+                *ctx.xmm_mut(7) = SIMD;
+                EXCEPTION_CONTINUE_EXECUTION
+            }
+
+            let return_slot = [0x1234u64, 0, 0];
+            let stack = return_slot.as_ptr() as u64;
+            let mut cpu = Cpu { r: [0; 16], x: [[0; 16]; 16], xh: [[0; 16]; 16], gs_base: 0, rip: 0 };
+            cpu.r[reg::RCX] = u64::from(CODE);
+            cpu.r[reg::RSP] = stack;
+            let handler = seh::add_vectored_handler(true, Handler::Host(edit));
+            // SAFETY: the synthetic call has a readable return slot and no arguments to copy.
+            unsafe { raise_exception(&raw mut cpu) };
+            assert!(seh::remove_vectored_handler(handler));
+            assert_eq!(cpu.r[reg::RAX], 42);
+            assert_eq!(cpu.x[7], SIMD);
+            // The import bridge still adds 8 for the implicit return.
+            assert_eq!(cpu.r[reg::RSP] + 8, stack + 16);
+        }
 
         /// A method that takes a float by value, in a table built with a plain cast (no `fn_addr!`).
         extern "system" fn probe_volume(_this: *mut u8, volume: f32, set: u32) -> u32 {
@@ -703,29 +734,27 @@ pub mod arm64 {
 
 #[cfg(test)]
 mod tests {
-    /// An object keeps its own table while another test has an image mapped: unit tests call
-    /// methods straight through it, and a bridge stub called that way crashes (#148).
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    /// Before loading a title, an object keeps the host table that Rust callers use directly.
+    #[cfg(target_os = "macos")]
     #[test]
-    fn objects_keep_their_table_while_a_test_maps_an_image() {
-        use baremetal_loader::native::seh::unwind;
+    fn objects_keep_their_table_without_a_loaded_title() {
+        use std::sync::atomic::{AtomicPtr, Ordering};
+
         type Method = extern "system" fn(*const Object) -> u32;
         #[repr(C)]
         struct Object {
-            table: *const [Method; 1],
+            table: AtomicPtr<[Method; 1]>,
         }
         extern "system" fn answer(_: *const Object) -> u32 {
             42
         }
         static TABLE: [Method; 1] = [answer];
-        let image = vec![0u8; 0x1000];
-        unwind::add_image(image.as_ptr() as usize, image.len(), None);
-        let mut object = Object { table: &TABLE };
-        // SAFETY: a live, writable object whose first word is a one-slot table.
-        unsafe { super::expose((&raw mut object).cast_const(), 1, "test object") };
-        unwind::remove_image(image.as_ptr() as usize);
-        assert!(std::ptr::eq(object.table, &TABLE), "the table was swapped for a bridged copy");
-        // SAFETY: the table's one method, called as a test calls it.
-        assert_eq!(unsafe { (*object.table)[0] }(&object), 42);
+        let object = Object { table: AtomicPtr::new(std::ptr::from_ref(&TABLE).cast_mut()) };
+        // SAFETY: the live object starts with an AtomicPtr to the one-slot method table.
+        unsafe { super::expose(&raw const object, 1, "test object") };
+        let table = object.table.load(Ordering::Acquire);
+        assert!(std::ptr::eq(table, &TABLE), "the host table must be kept before loading a title");
+        // SAFETY: the pointer matches the live one-slot host table.
+        assert_eq!(unsafe { (*table)[0] }(&object), 42);
     }
 }

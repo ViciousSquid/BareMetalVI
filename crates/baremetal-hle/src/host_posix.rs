@@ -26,11 +26,11 @@ use baremetal_platform::sync::{Event, Semaphore};
 use baremetal_platform::thread;
 
 mod coreaudio;
+pub use coreaudio::set_windowed_mute;
 pub(crate) mod fake_dll;
 pub(crate) mod files;
 mod mf;
 mod mixer;
-#[cfg(target_arch = "aarch64")]
 mod unwinding;
 mod sync;
 mod system;
@@ -116,7 +116,27 @@ pub extern "system" fn GetTickCount() -> u32 {
 }
 
 pub extern "system" fn Sleep(ms: u32) {
-    thread::sleep(Duration::from_millis(u64::from(ms)));
+    sleep_with(ms, std::thread::yield_now, thread::sleep);
+}
+
+fn sleep_with(ms: u32, yield_now: impl FnOnce(), sleep: impl FnOnce(Duration)) {
+    if ms == 0 {
+        yield_now();
+    } else {
+        sleep(Duration::from_millis(u64::from(ms)));
+    }
+}
+
+#[test]
+fn zero_sleep_yields_and_positive_sleep_waits() {
+    let yielded = std::cell::Cell::new(false);
+    sleep_with(0, || yielded.set(true), |_| panic!("zero sleep waited"));
+    assert!(yielded.get());
+    let slept = std::cell::Cell::new(None);
+    sleep_with(17, || panic!("positive sleep yielded"), |duration| {
+        slept.set(Some(duration));
+    });
+    assert_eq!(slept.get(), Some(Duration::from_millis(17)));
 }
 
 // Memory.
@@ -558,7 +578,7 @@ static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 
 fn new_handle(object: Object) -> *mut c_void {
     let handle = (NEXT_HANDLE.fetch_add(1, Ordering::Relaxed) as usize) << 2;
-    if std::env::var_os("BAREMETAL_TRACE_HANDLES").is_some() {
+    if baremetal_core::switches::TRACE_HANDLES.on() {
         let kind = match &object {
             Object::Event(_) => "event",
             Object::Semaphore(_) => "semaphore",
@@ -640,7 +660,7 @@ pub extern "system" fn CreateSemaphoreW(
     match Semaphore::new(initial as u32, max as u32) {
         Ok(s) => {
             let h = new_handle(Object::Semaphore(Arc::new(s)));
-            if std::env::var_os("BAREMETAL_TRACE_HANDLES").is_some() {
+            if baremetal_core::switches::TRACE_HANDLES.on() {
                 tracing::warn!("semaphore {h:?} initial {initial} max {max}");
             }
             h
@@ -763,12 +783,12 @@ static WATCHED: LazyLock<Mutex<std::collections::HashSet<usize>>> = LazyLock::ne
 
 /// `BAREMETAL_WATCH_HANDLE=<hex>`: logs every wait and release on that handle.
 fn watched(handle: usize, what: &str, arg: u32) {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("BAREMETAL_TRACE_HANDLES").is_some());
+    static ON: LazyLock<bool> = LazyLock::new(|| baremetal_core::switches::TRACE_HANDLES.on());
     if !*ON {
         return;
     }
     static WATCH: LazyLock<usize> = LazyLock::new(|| {
-        std::env::var("BAREMETAL_WATCH_HANDLE")
+        baremetal_core::switches::WATCH_HANDLE.var()
             .ok()
             .and_then(|v| usize::from_str_radix(v.trim_start_matches("0x"), 16).ok())
             .unwrap_or(0)
@@ -952,7 +972,7 @@ pub extern "system" fn CreateThread(
             },
             move |code| {
                 system::fls_thread_exit();
-                if std::env::var_os("BAREMETAL_TRACE_HANDLES").is_some() {
+                if baremetal_core::switches::TRACE_HANDLES.on() {
                     tracing::warn!("title thread ends, code {code:#x}");
                 }
                 lock(&finished.state).exit_code = code;
@@ -1181,7 +1201,6 @@ pub(crate) fn lookup(dll: &str, name: &str) -> Option<usize> {
 
 /// Exceptions on the arm64 host: the loader's dispatcher and unwinder over lifted frames (`seh`), and the
 /// two functions that read the caller's registers as `Raw` thunks over the `Cpu` (`title::arm64`).
-#[cfg(target_arch = "aarch64")]
 fn exceptions(name: &str) -> Option<usize> {
     use crate::title::arm64::raw_export;
     Some(match name {
@@ -1201,32 +1220,6 @@ fn exceptions(name: &str) -> Option<usize> {
         "SetUnhandledExceptionFilter" => crate::fn_addr!(unwinding::set_unhandled_exception_filter),
         _ => return None,
     })
-}
-
-#[cfg(target_arch = "x86_64")]
-fn exceptions(name: &str) -> Option<usize> {
-    use native::seh::api;
-    let direct = |address: usize| {
-        crate::title::declare_direct(address);
-        Some(address)
-    };
-    match name {
-        "RtlCaptureContext" => direct(api::capture_context_address()),
-        "RaiseException" => direct(api::raise_exception_address()),
-        "DebugBreak" => direct(api::debug_break_address()),
-        "RtlLookupFunctionEntry" => Some(crate::fn_addr!(api::lookup_function_entry)),
-        "RtlVirtualUnwind" => Some(crate::fn_addr!(api::virtual_unwind)),
-        "RtlAddFunctionTable" => Some(crate::fn_addr!(api::add_function_table)),
-        "RtlDeleteFunctionTable" => Some(crate::fn_addr!(api::delete_function_table)),
-        "RtlPcToFileHeader" => Some(crate::fn_addr!(api::pc_to_file_header)),
-        "RtlRestoreContext" => Some(crate::fn_addr!(api::restore_context)),
-        "RtlUnwindEx" => Some(crate::fn_addr!(api::unwind_ex)),
-        "__C_specific_handler" => Some(crate::fn_addr!(api::c_specific_handler)),
-        "AddVectoredExceptionHandler" => Some(crate::fn_addr!(api::add_vectored)),
-        "RemoveVectoredExceptionHandler" => Some(crate::fn_addr!(api::remove_vectored)),
-        "SetUnhandledExceptionFilter" => Some(crate::fn_addr!(api::set_unhandled)),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -1335,7 +1328,7 @@ mod clock_tests {
     #[test]
     fn guest_clocks_agree_and_slow_down_together() {
         const NAME: &str = "host_posix::clock_tests::guest_clocks_agree_and_slow_down_together";
-        const CHILD: &str = "BAREMETAL_TEST_CLOCK_RATE";
+        const CHILD: &str = baremetal_core::switches::TEST_CLOCK_RATE.name;
         if let Ok(rate) = std::env::var(CHILD) {
             check_rate(rate.parse().unwrap());
             return;
@@ -1345,10 +1338,10 @@ mod clock_tests {
             child
                 .args(["--exact", NAME])
                 .env(CHILD, rate)
-                .env_remove("BAREMETAL_CLOCK_SLOW_AFTER");
+                .env_remove(baremetal_core::switches::CLOCK_SLOW_AFTER.name);
             match setting {
-                Some(setting) => child.env("BAREMETAL_CLOCK_SLOW", setting),
-                None => child.env_remove("BAREMETAL_CLOCK_SLOW"),
+                Some(setting) => child.env(baremetal_core::switches::CLOCK_SLOW.name, setting),
+                None => child.env_remove(baremetal_core::switches::CLOCK_SLOW.name),
             };
             let status = child.status().unwrap();
             assert!(status.success(), "clock rate {rate}: {status}");

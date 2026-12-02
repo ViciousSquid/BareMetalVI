@@ -546,7 +546,7 @@ struct Lane {
     held: Vec<(u64, Command)>,
     /// Submitted, by sequence number: reads not started, status entries
     /// not written, reads running, and failures not yet reported.
-    reads: BTreeMap<u64, Request>,
+    reads: BTreeMap<u64, Pending>,
     statuses: BTreeMap<u64, Status>,
     running: BTreeMap<u64, Running>,
     failures: BTreeMap<u64, HRESULT>,
@@ -571,6 +571,8 @@ struct Job {
     seq: u64,
     request: Request,
     staging: u64,
+    /// Keeps the file alive until the job is done (#528, was #475).
+    _file: Option<FileRef>,
 }
 
 // SAFETY: as for `Lane`.
@@ -616,7 +618,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
             .count();
         tracing::info!(workers = started, "dstorage: workers");
-        if std::env::var_os("BAREMETAL_DSTORAGE_LOG").is_some() {
+        if baremetal_core::switches::DSTORAGE_LOG.on() {
             let _ = std::thread::Builder::new().name("dstorage log".into()).spawn(|| {
                 loop {
                     std::thread::sleep(std::time::Duration::from_secs(3));
@@ -648,6 +650,7 @@ impl Scheduler {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    let mut file_input = baremetal_core::switches::DSTORAGE_REUSE_FILE_INPUT.on().then(Vec::new);
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
@@ -662,8 +665,11 @@ fn work(scheduler: &'static Scheduler) {
         // A panic killed the worker and left its read running for good, so the status entries
         // behind it never completed (#446). The request is plain data, and what a failed one
         // leaves in its destination is undefined anyway.
-        let result = std::panic::catch_unwind(|| execute(&job.request))
-            .unwrap_or_else(|panic| Err(panicked(&job.request, panic.as_ref())));
+        // A later request overwrites every byte it uses, even if a previous read panicked.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            execute(&job.request, file_input.as_mut())
+        }))
+        .unwrap_or_else(|panic| Err(panicked(&job.request, panic.as_ref())));
         lanes = scheduler.lock();
         lanes.finish(&job, result);
         lanes.count(&job, started);
@@ -724,14 +730,15 @@ impl Lanes {
             .filter_map(|(&id, l)| Some((l.clock, *l.reads.keys().next()?, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let (&seq, &request) = lane.reads.first_key_value()?;
+        let (&seq, first) = lane.reads.first_key_value()?;
+        let request = first.request;
         let staging = staging_bytes(&request);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
             return None;
         }
-        lane.reads.pop_first();
+        let file = lane.reads.pop_first().and_then(|(_, pending)| pending.file);
         let started = std::time::Instant::now();
         let thread = std::thread::current();
         lane.running.insert(
@@ -753,6 +760,7 @@ impl Lanes {
             seq,
             request,
             staging,
+            _file: file,
         })
     }
 
@@ -968,8 +976,51 @@ const SUPPORTED: u64 = ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE;
 const PAGE: usize = 64 * 1024;
 
 enum Command {
-    Read(Request),
+    Read(Pending),
     Status(Status),
+}
+
+impl Command {
+    /// A read, holding a reference on its file until it is done or dropped.
+    fn read(request: Request) -> Command {
+        Command::Read(Pending { file: FileRef::take(&request), request })
+    }
+}
+
+/// An enqueued read and its hold on the file it reads.
+struct Pending {
+    request: Request,
+    file: Option<FileRef>,
+}
+
+impl std::ops::Deref for Pending {
+    type Target = Request;
+
+    fn deref(&self) -> &Request {
+        &self.request
+    }
+}
+
+/// A reference on a file object of ours, which the title may release once it has enqueued the
+/// read (#528, was #475). `enqueue_status` holds its array the same way.
+struct FileRef(*mut Instance<File>);
+
+impl FileRef {
+    /// The request's file, `AddRef`ed; `None` for a memory source or no source.
+    fn take(request: &Request) -> Option<FileRef> {
+        if request.options & MEMORY_SOURCE != 0 || request.source.is_null() {
+            return None;
+        }
+        let file = request.source.cast_mut().cast::<Instance<File>>();
+        add_ref_instance(file);
+        Some(FileRef(file))
+    }
+}
+
+impl Drop for FileRef {
+    fn drop(&mut self) {
+        release(self.0);
+    }
 }
 
 /// A status entry to write, holding a reference on its array.
@@ -996,7 +1047,7 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
     };
-    queue(this, Command::Read(request));
+    queue(this, Command::read(request));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -1125,7 +1176,7 @@ fn panicked(request: &Request, panic: &(dyn std::any::Any + Send)) -> HRESULT {
 #[cfg(test)]
 const PANIC_TAG: u64 = u64::MAX;
 
-fn execute(request: &Request) -> Result<(), HRESULT> {
+fn execute(request: &Request, file_input: Option<&mut Vec<u8>>) -> Result<(), HRESULT> {
     #[cfg(test)]
     if request.tag == PANIC_TAG {
         panic!("dstorage: a test request panics");
@@ -1138,7 +1189,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     if request.source.is_null() || request.destination.is_null() {
         return Err(fail(E_INVALIDARG, "no source or destination"));
     }
-    if std::env::var_os("BAREMETAL_TRACE_DSTORAGE_FILES").is_some() {
+    if baremetal_core::switches::TRACE_DSTORAGE_FILES.on() {
         static SEEN: Mutex<BTreeMap<String, (u64, u64)>> = Mutex::new(BTreeMap::new());
         let name = source_name(request).to_owned();
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -1174,7 +1225,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     } else {
         None
     };
-    let source = read_source(request).map_err(|error| {
+    let source = read_source(request, file_input).map_err(|error| {
         let why = format!("reading the source: {}", host_error(&error));
         fail(read_hresult(&error), &why)
     })?;
@@ -1223,7 +1274,7 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
 fn dump_bcpack(bc: u8, packed: &[u8], out: &[u8]) {
     static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let Some(dir) = DIR.get_or_init(|| std::env::var_os("BAREMETAL_DUMP_BCPACK").map(Into::into)) else {
+    let Some(dir) = DIR.get_or_init(|| baremetal_core::switches::DUMP_BCPACK.var_os().map(Into::into)) else {
         return;
     };
     if !matches!(bc, 1 | 3 | 4 | 5) {
@@ -1276,13 +1327,28 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::parse(&bytes).map_err(|e| e.to_string())
 }
 
-/// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> std::io::Result<Cow<'static, [u8]>> {
+/// Maximum compressed file input retained by each worker between requests.
+const MAX_REUSED_FILE_INPUT: usize = 64 * 1024;
+
+/// Reads a compressed request's source. Small file reads can reuse the worker's buffer.
+fn read_source<'a>(
+    request: &Request,
+    file_input: Option<&'a mut Vec<u8>>,
+) -> std::io::Result<Cow<'a, [u8]>> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
+        return Ok(Cow::Borrowed(bytes));
+    }
+    if let Some(buffer) = file_input.filter(|_| size <= MAX_REUSED_FILE_INPUT) {
+        if size > buffer.len() {
+            let new_len = size.next_power_of_two();
+            buffer.reserve_exact(new_len - buffer.len());
+            buffer.resize(new_len, 0);
+        }
+        let bytes = &mut buffer[..size];
+        read_into(request, bytes)?;
         return Ok(Cow::Borrowed(bytes));
     }
     let mut bytes = vec![0; size];
@@ -1351,7 +1417,12 @@ fn into_destination(
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        return fill(out).map(drop);
+        let written = fill(out);
+        #[cfg(target_os = "macos")]
+        baremetal_gpu::native::note_texture_write(
+            request.destination as usize, written.as_ref().copied().unwrap_or(len),
+        );
+        return written.map(drop);
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let count = (offset + len).div_ceil(PAGE);
@@ -1682,6 +1753,49 @@ mod tests {
     }
 
     #[test]
+    fn compressed_file_input_reuses_storage_with_exact_read_lengths() {
+        let contents = pattern(MAX_REUSED_FILE_INPUT + 1);
+        let (_dir, file) = file_with(&contents);
+        let req = |offset, size| request(ZLIB, std::ptr::null_mut(), 0, file, offset, size);
+        let mut buffer = Vec::new();
+
+        let first = read_source(&req(0, MAX_REUSED_FILE_INPUT), Some(&mut buffer)).unwrap();
+        assert!(matches!(first, Cow::Borrowed(_)));
+        assert_eq!(&*first, &contents[..MAX_REUSED_FILE_INPUT]);
+        let address = first.as_ptr();
+
+        let short = read_source(&req(7, 3), Some(&mut buffer)).unwrap();
+        assert_eq!(&*short, &contents[7..10]);
+        assert_eq!(short.as_ptr(), address);
+        let uncached = read_source(&req(0, contents.len()), Some(&mut buffer)).unwrap();
+        assert!(matches!(uncached, Cow::Owned(_)));
+        assert_eq!(&*uncached, &contents);
+        assert_eq!(buffer.len(), MAX_REUSED_FILE_INPUT);
+        assert_eq!(buffer.as_ptr(), address);
+    }
+
+    #[test]
+    fn short_compressed_file_read_cannot_reuse_stale_bytes() {
+        let plain = pattern(4096);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+        let (_dir, file) = file_with(&packed);
+        let mut out = vec![0; plain.len()];
+        let mut request = request(ZLIB, out.as_mut_ptr().cast(), out.len(), file, 0, packed.len());
+        let mut buffer = Vec::new();
+        execute(&request, Some(&mut buffer)).unwrap();
+        assert_eq!(out, plain);
+
+        out.fill(0x5a);
+        request.offset = 1;
+        assert_eq!(execute(&request, Some(&mut buffer)), Err(END_OF_FILE));
+        assert!(out.iter().all(|&byte| byte == 0x5a));
+
+        request.offset = 0;
+        execute(&request, Some(&mut buffer)).unwrap();
+        assert_eq!(out, plain);
+    }
+
+    #[test]
     fn memory_sources_inflate_too() {
         let plain = pattern(70_000);
         let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
@@ -1782,7 +1896,7 @@ mod tests {
         let mut r = request(options, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0);
         (r.destination_size, r.source_size) = (size, size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
-        lane.unsubmitted.push(Command::Read(r));
+        lane.unsubmitted.push(Command::read(r));
     }
 
     #[test]
@@ -1915,9 +2029,9 @@ mod tests {
             let mut l = s.lock();
             let lane = l.lanes.get_mut(&0).unwrap();
             lane.unsubmitted.extend([
-                Command::Read(bad),
+                Command::read(bad),
                 status(0),
-                Command::Read(good),
+                Command::read(good),
                 status(1),
             ]);
             l.submit(0);
@@ -1942,7 +2056,7 @@ mod tests {
             .get_mut(&0)
             .unwrap()
             .unsubmitted
-            .push(Command::Read(r));
+            .push(Command::read(r));
         l.submit(0);
         let job = l.start().unwrap();
         let running = running_reads(&l);
@@ -2061,6 +2175,39 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(result(array, 0), E_PENDING);
         assert_eq!(out, [0; 16]);
+    }
+
+    /// The count of references on a file object: one `AddRef` and its `Release` (#528, was #475).
+    fn file_refs(file: *mut c_void) -> u32 {
+        let add_ref: extern "system" fn(*mut c_void) -> u32 = call(file, 8);
+        let release: extern "system" fn(*mut c_void) -> u32 = call(file, 0x10);
+        let counted = add_ref(file);
+        release(file);
+        counted - 1
+    }
+
+    /// A queued request keeps its file alive until the request is done or dropped: the title may
+    /// release the file as soon as it has enqueued the read.
+    #[test]
+    fn a_queued_request_holds_a_reference_on_its_file() {
+        let (_dir, file) = file_with(&pattern(64));
+        let (queue, array) = (new_queue(0), status_array(1));
+        let mut out = [0u8; 16];
+        assert_eq!(file_refs(file), 1);
+        enqueue(queue, &request(0, out.as_mut_ptr().cast(), 16, file, 8, 16));
+        assert_eq!(file_refs(file), 2, "the queued request holds no reference on its file");
+
+        // Done: the reference goes. The title's own keeps the file here to count it.
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        assert_eq!(out, pattern(64)[8..24]);
+        assert_eq!(file_refs(file), 1, "a finished request still holds its file");
+
+        // A request that never runs lets go too, when its queue closes.
+        enqueue(queue, &request(0, out.as_mut_ptr().cast(), 16, file, 8, 16));
+        void(queue, 0x40);
+        assert_eq!(file_refs(file), 1, "a dropped request still holds its file");
     }
 
     #[test]
@@ -2569,7 +2716,7 @@ mod tests {
         let mut dst = [0u8; 4];
         let req = request(0, dst.as_mut_ptr().cast(), 4, std::ptr::null(), 0, 4);
         assert_eq!(source_name(&req), "<null>");
-        assert_eq!(execute(&req), Err(E_INVALIDARG));
+        assert_eq!(execute(&req, None), Err(E_INVALIDARG));
 
         let err = fill_at(&mut dst, u64::MAX - 1, |buf, _| {
             buf[0] = 1;

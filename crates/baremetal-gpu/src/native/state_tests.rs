@@ -251,6 +251,40 @@ fn blend_and_write_mask_are_applied() {
     assert!(near(px(&r.read(&color), 8, 8), [64, 64, 64, 255]));
 }
 
+// Metal uses alpha coverage for the host's single-sample color targets too. Verify the
+// observed cutout behavior at values well away from its threshold (#397).
+#[test]
+fn alpha_to_coverage_controls_the_metal_color_write() {
+    use crate::native::state::Graphics;
+
+    let Some(r) = Rig::new() else { return };
+    let color = r.target(Format::Rgba8Unorm, false);
+    let state = [ColorState { blend: None, write_mask: 0xf }];
+    let enabled = baremetal_core::switches::ALPHA_TO_COVERAGE.on();
+    for (requested, alpha, solid) in [
+        (true, 0.25, [255, 0, 0, 64]),
+        (true, 0.75, [255, 0, 0, 191]),
+        (false, 0.25, [255, 0, 0, 64]),
+    ] {
+        let mut blend = [0_u32; 83];
+        blend[0] = 8;
+        blend[1] = u32::from(requested);
+        let mut graphics = Graphics::default();
+        // SAFETY: `blend` holds the tag and all words of the blend subobject.
+        unsafe { graphics.read(8, blend.as_ptr().cast()) };
+        let pso = r.pipeline(None, &state, |d| d.raster = graphics.raster());
+        let mut list = r.list(&color, None, [0.0, 0.0, 1.0, 1.0]);
+        r.draw(&mut list, &pso, 0, &triangle([1.0, 0.0, 0.0, alpha]));
+        run(&r.h, &[&list]);
+        let expected = if enabled && requested && alpha == 0.25 {
+            [0, 0, 255, 255]
+        } else {
+            solid
+        };
+        assert_eq!(px(&r.read(&color), 8, 8), expected, "requested {requested}, alpha {alpha}");
+    }
+}
+
 /// Blending with a second source colour (`Src1` factors): the pixel program exports mrt0
 /// (1, 0, 0, 1) and mrt1 (0.5, 0.5, 0.5, 0.5), the console's second source. With factors
 /// (source 1, zero) the target takes mrt0 x mrt1. Before, the pixel function was converted with
@@ -642,7 +676,7 @@ fn unordered_access_clears_write_the_view() {
         crate::descriptor::view(start + 32 * i).expect("a view")
     };
     let texture = |view: &crate::descriptor::View| match r.h.unordered_clear_target(view) {
-        Some((ClearTarget::Texture(t), ..)) => t,
+        Some((ClearTarget::Texture(t, _), ..)) => t,
         _ => panic!("a texture to clear"),
     };
     // An 8-bit mask the title made a render target and unordered access, cleared to 1.0.
@@ -857,5 +891,42 @@ fn vertex_id_rectangle_lists_cover_both_triangles_direct_and_indirect() {
                 }
             }
         }
+    }
+}
+
+/// A pixel program that exports only some channels of a colour target keeps them in their
+/// channels. Metal Shader Converter maps a target's output from red onward, whatever column its
+/// signature element starts at, so an export of blue and alpha (a compressed export of the
+/// second register only, `en = 0xc`) or of alpha alone (`en = 0x8`) needs an element that
+/// starts at red. Before that, alpha landed in green and the alpha-only write mask kept the
+/// cleared 0.
+#[test]
+fn a_partial_pixel_export_writes_the_alpha_channel() {
+    use baremetal_shader::native::HwStage;
+
+    let Some(r) = Rig::new() else { return };
+    let color = r.target(Format::Rgba8Unorm, false);
+    let state = [ColorState { blend: None, write_mask: 8 }];
+    for (export, sources) in [
+        (0xf800_1c0c, 0x0000_0080), // exp mrt0, off, off, v0, v0 done compr vm
+        (0xf800_1c0f, 0x0000_0001), // exp mrt0, v1, v1, v0, v0 done compr vm
+        (0xf800_1808, 0x0200_0000), // exp mrt0, off, off, off, v2 done vm
+    ] {
+        let words = [
+            0x7e00_02ffu32, 0x3c00_0000, // v_mov_b32 v0: high half 1.0 (alpha), low half 0
+            0x7e02_0280,                // v_mov_b32 v1, 0
+            0x7e04_02f2,                // v_mov_b32 v2, 1.0
+            export, sources, 0xbf81_0000,
+        ];
+        let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let mut meta = [0; 0x10];
+        meta[12] = 0x40;
+        let container = baremetal_shader::emit::graphics::container(HwStage::Ps, &bytes, &meta).unwrap();
+        let ps = crate::native::shaders::translate(&container).unwrap();
+        let pipe = r.pipeline_with_pixel(&ps, &state, false).unwrap();
+        let mut list = r.list(&color, None, [0.25, 0.5, 0.75, 0.0]);
+        r.draw(&mut list, &pipe, 0, &triangle([1.0; 4]));
+        run(&r.h, &[&list]);
+        assert_eq!(px(&r.read(&color), 8, 8), [64, 128, 191, 255], "export {export:#x}");
     }
 }

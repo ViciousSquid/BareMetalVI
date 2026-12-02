@@ -159,6 +159,31 @@ fn lds_shared_across_the_halves_behind_a_uniform_branch() {
 }
 
 #[test]
+fn adjacent_lds_reads_keep_the_cross_half_data() {
+    let mut w = vec![V_LSHLREV_V1_2_V0];
+    w.extend(DS_WRITE_V0_AT_V1);
+    w.extend([
+        0x4C06_00BF, // v_sub_nc_u32 v3, 63, v0
+        0x3406_0682, // v_lshlrev_b32 v3, 2, v3
+        0xBF07_8004, // s_cmp_lg_u32 s4, 0
+        0xBF84_0009, // s_cbranch_scc0 end
+        S_WAITCNT_LGKM,
+    ]);
+    w.extend(DS_READ_V2_AT_V3);
+    w.extend([0xD8D8_0000, 0x0400_0001]); // ds_read_b32 v4, v1
+    w.push(S_WAITCNT_LGKM);
+    w.push(0x4A04_0902); // v_add_nc_u32 v2, v2, v4
+    w.extend(GLOBAL_STORE_V2_AT_V1);
+    w.push(S_ENDPGM);
+    let got = run(&w, 1, 1);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got, [63; 64]);
+    assert_eq!(run(&w, 1, 0), [CANARY; 64]);
+}
+
+#[test]
 fn the_thread_group_info_sgpr_numbers_the_console_waves() {
     // Two console waves of 64, four host waves. `s5`, the info SGPR (bit 10), holds the wave's
     // index in bits 6-11 and 20-24 and the group's wave count in bits 0-5; `(s5 & 0xfc0)` is
@@ -2987,19 +3012,32 @@ fn stress(threads: u32, groups: u32) -> Option<(std::time::Duration, Vec<u32>)> 
 /// and in 4,096 groups of four (paired), the same threads in all. Both must be right, and the
 /// paired form no slower than four times the other (it ran 5.5 ms against 5.1 here; the spinning
 /// barrier took 518 ms and stored wrong values).
+///
+/// The times are GPU wall-clock, so other GPU work on the machine can inflate either one (#148: 93 ms
+/// against 16.7 ms in a full run). A busy GPU slows a try by a random amount, a waiting barrier slows
+/// every try by about 100 times. So the ratio is checked on up to `TRIES` tries and the test passes
+/// on the first try that holds it; the values are checked on every try.
 #[test]
 fn paired_lanes_at_the_scale_of_a_world_dispatch() {
-    let Some((one, got1)) = stress(64, 16_384) else { return };
-    let (four, got4) = stress(256, 4_096).unwrap();
-    eprintln!("one console wave a group: {one:?}; four a group (paired form): {four:?}");
+    const TRIES: usize = 5;
     // Each lane adds its wave's lane 35 (1000 + 64w + 35) once a trip: 16 trips, 17 in odd waves.
     let want = |w: u32| (1035 + 64 * w) * (16 + (w & 1));
-    assert!(got1.iter().all(|&v| v == want(0)), "one wave: {:?}", &got1[..4]);
-    for w in 0..4 {
-        let at = (w * 64) as usize;
-        assert!(got4[at..at + 64].iter().all(|&v| v == want(w)), "wave {w}: {:?}", &got4[at..at + 4]);
+    let mut times = Vec::new();
+    for _ in 0..TRIES {
+        let Some((one, got1)) = stress(64, 16_384) else { return };
+        let (four, got4) = stress(256, 4_096).unwrap();
+        eprintln!("one console wave a group: {one:?}; four a group (paired form): {four:?}");
+        assert!(got1.iter().all(|&v| v == want(0)), "one wave: {:?}", &got1[..4]);
+        for w in 0..4 {
+            let at = (w * 64) as usize;
+            assert!(got4[at..at + 64].iter().all(|&v| v == want(w)), "wave {w}: {:?}", &got4[at..at + 4]);
+        }
+        if four < one * 4 {
+            return;
+        }
+        times.push((four, one));
     }
-    assert!(four < one * 4, "the paired form waits on nothing: {four:?} against {one:?}");
+    panic!("the paired form waits on nothing: (paired, one) in {TRIES} tries: {times:?}");
 }
 
 /// Waves 2 and 3 of a group of four end before a title barrier (an early exit, as the tiled
@@ -4449,6 +4487,109 @@ fn a_barrier_behind_a_mask_branch_on_a_user_sgpr_runs_as_the_group_takes_it_on_t
     }
 }
 
+/// LDS word 0 set to 0 (`v1` is 0), then a barrier.
+const ZERO_WORD_0: [u32; 5] = [0x7E02_0280, 0xD834_0000, 0x0000_0101, S_WAITCNT_LGKM, 0xBF8A_0000];
+/// The vote above, once, and a barrier. In a group of two console waves, wave 0's lanes below 40
+/// enter. The 34 of them above 5 (6..=39) are the vote, and each of the 40 lanes adds 34 to LDS
+/// word 0: 40 * 34 = 1,360. Wave 1 (threads 64 to 127) has no lane below 40: it adds nothing and
+/// goes to the barrier.
+const VOTE: [u32; 11] = [
+    0xBE9C_047E, // s_mov_b64 s[28:29], exec
+    0x7DA8_00A8, // v_cmpx_gt_u32 exec, 40, v0
+    0xBF88_0005, // s_cbranch_execz over the add
+    0x7D82_0085, // v_cmp_lt_u32 vcc, 5, v0
+    0xBE86_106A, // s_bcnt1_i32_b64 s6, vcc
+    0x7E04_0206, // v_mov_b32 v2, s6
+    0xD800_0000,
+    0x0000_0201, // ds_add_u32 v1, v2
+    0xBEFE_041C, // s_mov_b64 exec, s[28:29]
+    S_WAITCNT_LGKM,
+    0xBF8A_0000, // s_barrier
+];
+/// Thread 64, wave 1's first, stores LDS word 0 to the group's dword: `dst[s5]`.
+const STORE_WORD_0: [u32; 9] = [
+    0x7DA4_00C0, // v_cmpx_eq_u32 exec, 64, v0
+    0xD8D8_0000,
+    0x0200_0001, // ds_read_b32 v2, v1
+    S_WAITCNT_LGKM,
+    0x7E02_0205, // v_mov_b32 v1, s5
+    0x3402_0282, // v_lshlrev_b32 v1, 2, v1
+    GLOBAL_STORE_V2_AT_V1[0],
+    GLOBAL_STORE_V2_AT_V1[1],
+    S_ENDPGM,
+];
+
+/// One pipeline of `words` in the paired form, the only one that takes them here, in groups of two
+/// console waves (`s5` the group id): 1 group, then 4,096 (a world dispatch's scale, as #288 asks of
+/// a barrier taken for even), with each `s4` of `cases`. Every group stores that case's total.
+fn check_group_totals(words: &[u32], cases: [(u32, u32); 2]) {
+    let rsrc2 = 1 << 15 | 1 << 7; // LDS and the group id in s5.
+    let fast = try_translate_wave(words, 5, rsrc2, 128, true, without_other_forms(fast_path()));
+    assert!(fast.is_err(), "refused on the fast path");
+    let cs = translate_io(words, 5, rsrc2, 128, several_waves());
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let Pipe::Compute(pso) = t.compute_pipe(&cs, "group totals") else { panic!("not made: {:?}", t.shaders) };
+    let [c, d] = halves(VA_A + 0x4_0000);
+    for groups in [1, 4_096] {
+        for (s4, total) in cases {
+            f.put(DST, &[CANARY; 4_097]);
+            let mut l = NativeList::default();
+            l.set_compute_pipeline(&pso);
+            l.set_compute_root_constants(0, &[0, 0, c, d, s4]);
+            l.dispatch(groups, 1, 1).unwrap();
+            super::run(&t.host, &[&l]);
+            assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+            let mut want = vec![CANARY; 4_097];
+            want[..groups as usize].fill(total);
+            assert_eq!(f.get(DST, 4_097), want, "s4 = {s4}, {groups} groups");
+        }
+    }
+}
+
+/// #308: the vote once a trip of a loop counted to the first lane of a VGPR every lane computes
+/// from `s4`: 2 and 3 converted to float, rounded up and back are 2 and 3. Two trips add
+/// 2 * 1,360 = 2,720, three 3 * 1,360 = 4,080. One pipeline makes both counts, so the barrier is
+/// in a loop, not unrolled. Refused without `lanes_alike`: each wave's first lane read is its own.
+#[test]
+fn a_barrier_loop_counted_to_a_first_lane_every_lane_holds_sums_its_votes_at_world_scale() {
+    let mut w = vec![
+        0xBEA1_0380, // s_mov_b32 s33, 0
+        0x7E04_0C04, // v_cvt_f32_u32 v2, s4
+        0x7E04_4502, // v_ceil_f32 v2, v2
+        0x7E04_0F02, // v_cvt_u32_f32 v2, v2
+        0x7E46_0502, // v_readfirstlane_b32 s35, v2
+    ];
+    w.extend(ZERO_WORD_0);
+    w.extend(VOTE); // loop:
+    w.extend([
+        0x8121_8121, // s_add_i32 s33, s33, 1
+        0xBF06_2321, // s_cmp_eq_u32 s33, s35
+        0xBF84_FFF2, // s_cbranch_scc0 loop
+    ]);
+    w.extend(STORE_WORD_0);
+    check_group_totals(&w, [(2, 2_720), (3, 4_080)]);
+}
+
+/// #308: the mask branch of
+/// `a_barrier_behind_a_mask_branch_on_a_user_sgpr_runs_as_the_group_takes_it_on_the_gpu`. With `s4` 0
+/// the mask is each wave's EXEC, so both waves vote twice: 2 * 1,360 = 2,720. With 1 it is 0, so
+/// both skip the second vote and its barrier: 1,360.
+#[test]
+fn a_mask_branch_on_a_user_sgpr_over_a_barrier_sums_its_votes_at_world_scale() {
+    let mut w = ZERO_WORD_0.to_vec();
+    w.extend(VOTE);
+    w.extend([
+        0xBF06_8004, // s_cmp_eq_u32 s4, 0
+        0x8586_807E, // s_cselect_b64 s[6:7], exec, 0
+        0x87EA_067E, // s_and_b64 vcc, exec, s[6:7]
+        0xBF86_0000 | VOTE.len() as u32, // s_cbranch_vccz past the second vote
+    ]);
+    w.extend(VOTE);
+    w.extend(STORE_WORD_0);
+    check_group_totals(&w, [(0, 2_720), (1, 1_360)]);
+}
+
 #[test]
 fn barrier_loops_that_halve_their_counter_are_unrolled_and_sum_their_vote_each_trip_on_the_gpu() {
     // The loop above with a counter halved each trip, as group reductions do (#288): from 512 by
@@ -4672,7 +4813,7 @@ fn wave64_paired_masks_sharing_a_low_dword_select_and_carry_accurately_on_metal(
         return;
     }
     let want: Vec<u32> = (0..64u32)
-        .map(|l| u32::from(l >= 2 && l < 32) + u32::from(l >= 2))
+        .map(|l| u32::from((2..32).contains(&l)) + u32::from(l >= 2))
         .collect();
     assert_eq!(got, want);
 
@@ -4782,30 +4923,46 @@ fn wave32_scc_phi_joining_saveexec_and_compare_runs_in_lockstep_on_metal() {
     }
 }
 
-/// Wave32 three-XOR `s_xor_b64` swap of `(data_lo, mask_hi)` (`s[10:11]`) with `(5, 9)`
-/// (`s[20:21]`): verifies that `s20` receives the low-dword data directly, `s21` receives the
-/// high-dword compare mask, `s[10:11]` receives `(5, 9)`, and `SCC` of the second `s_xor_b64`
-/// reflects `(s20 | s21) != 0` across all four `(data == 0 / != 0) x (mask == 0 / != 0)` cases.
+/// Wave32 `WaveIsFirstLane` prologue (`s74 = exec_lo; exec_lo = wqm(exec_lo); s10 = s74 & exec_lo;
+/// s11 = s_ff1_i32_b32(s10); v_cmpx_eq_i32 exec_lo, s11, lane_id; s_cbranch_execz B2`) writing an
+/// otherwise-uninitialized hardware SGPR (`vcc_lo`) in `B1` and reading it in `B2`. Lockstep proves
+/// `B0 -> B2` never taken (`Bool::FALSE`), pruning the `INPUT S(106)` phi edge (which otherwise
+/// fails as `"a hardware SGPR input"`), and produces exact results across all 32 lanes on Metal.
 #[test]
-fn wave32_xor_swap_with_mask_in_high_dword_preserves_data_mask_and_scc_on_metal() {
+fn wave32_first_lane_branch_eliminates_uninitialized_sgpr_edge_on_metal() {
     let w = [
-        0x8705_BF04u32, // s_and_b32 s5, s4, 63 (limit)
-        0x900A_8804,    // s_lshr_b32 s10, s4, 8 (low dword data)
-        0xD4C4_000B,
-        0x0002_0005,    // v_cmp_gt_u32_e64 s11, s5, v0 (high dword mask: v0 < limit)
-        0xBE94_0385,    // s_mov_b32 s20, 5
-        0xBE95_0389,    // s_mov_b32 s21, 9
-        0x898A_140A,    // s_xor_b64 s[10:11], s[10:11], s[20:21]
-        0x8994_140A,    // s_xor_b64 s[20:21], s[10:11], s[20:21] (s20: data, s21: mask, SCC: (s20|s21)!=0)
-        0x850C_80FF,
-        100,            // s_cselect_b32 s12, 100, 0 (reads SCC)
-        0x898A_140A,    // s_xor_b64 s[10:11], s[10:11], s[20:21] (s10: 5, s11: 9)
-        0xD501_0002,
-        0x0055_1480,    // v_cndmask_b32_e64 v2, 0, 10, s21
-        0x4A04_0414,    // v_add_nc_u32 v2, s20, v2
-        0x4A04_040C,    // v_add_nc_u32 v2, s12, v2
-        0x4A04_040A,    // v_add_nc_u32 v2, s10, v2
-        0x4A04_040B,    // v_add_nc_u32 v2, s11, v2
+        0xBECA_037Eu32, // s_mov_b32 s74, exec_lo
+        0xBEFE_097E,    // s_wqm_b32 exec_lo, exec_lo
+        0xD765_0006,
+        0x0001_00C1, // v_mbcnt_lo_u32_b32 v6, -1, 0
+        0x870A_7E4A, // s_and_b32 s10, s74, exec_lo
+        0xBE8B_130A, // s_ff1_i32_b32 s11, s10
+        0xBE8C_037E, // s_mov_b32 s12, exec_lo
+        0x7D24_0C0B, // v_cmpx_eq_i32 exec_lo, s11, v6
+        0xBF88_0003, // s_cbranch_execz +3 (skip B1)
+        // B1 (first lane only; writes vcc_lo, an uninitialized hardware SGPR on entry):
+        0x4A0E_0004, // v_add_nc_u32 v7, s4, v0
+        0x7E1E_0507, // v_readfirstlane_b32 s15, v7
+        0x806A_870F, // s_add_u32 vcc_lo, s15, 7
+        // B2:
+        0xBEFE_030C, // s_mov_b32 exec_lo, s12
+        0x4A04_006A, // v_add_nc_u32 v2, vcc_lo, v0
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
+    assert_eq!(refusal32(&w), None);
+    for flag in [0u32, 100, 0x1234_5600] {
+        let got = run32(&w, flag);
+        if got.is_empty() {
+            return;
+        }
+        let want: Vec<u32> = (0..32u32).map(|l| flag.wrapping_add(7).wrapping_add(l)).collect();
+        assert_eq!(got, want, "flag={flag:#x}");
+    }
+}
+
 /// Wave64 loop whose lanes leave at different passes (`(lane & 7) + 1`), gathering `v5 == 3` into
 /// `s[8:9]` while swapping `s[8:9]` with unknown scalars `(flag, ~flag)` via three `s_xor_b64`
 /// inside the loop, then reading `s[8:9]` after the loop with `v_cndmask_b32`. Runs `128` threads
@@ -4837,38 +4994,11 @@ fn wave64_xor_swapped_loop_mask_read_after_exit_runs_on_metal() {
         0xD501_0002,
         0x0021_0280, // v_cndmask_b32_e64 v2, 0, 1, s[8:9]
         0x4A04_040C, // v_add_nc_u32 v2, s12, v2
-/// Wave32 `WaveIsFirstLane` prologue (`s74 = exec_lo; exec_lo = wqm(exec_lo); s10 = s74 & exec_lo;
-/// s11 = s_ff1_i32_b32(s10); v_cmpx_eq_i32 exec_lo, s11, lane_id; s_cbranch_execz B2`) writing an
-/// otherwise-uninitialized hardware SGPR (`vcc_lo`) in `B1` and reading it in `B2`. Lockstep proves
-/// `B0 -> B2` never taken (`Bool::FALSE`), pruning the `INPUT S(106)` phi edge (which otherwise
-/// fails as `"a hardware SGPR input"`), and produces exact results across all 32 lanes on Metal.
-#[test]
-fn wave32_first_lane_branch_eliminates_uninitialized_sgpr_edge_on_metal() {
-    let w = [
-        0xBECA_037Eu32, // s_mov_b32 s74, exec_lo
-        0xBEFE_097E,    // s_wqm_b32 exec_lo, exec_lo
-        0xD765_0006,
-        0x0001_00C1, // v_mbcnt_lo_u32_b32 v6, -1, 0
-        0x870A_7E4A, // s_and_b32 s10, s74, exec_lo
-        0xBE8B_130A, // s_ff1_i32_b32 s11, s10
-        0xBE8C_037E, // s_mov_b32 s12, exec_lo
-        0x7D24_0C0B, // v_cmpx_eq_i32 exec_lo, s11, v6
-        0xBF88_0003, // s_cbranch_execz +3 (skip B1)
-        // B1 (first lane only; writes vcc_lo, an uninitialized hardware SGPR on entry):
-        0x4A0E_0004, // v_add_nc_u32 v7, s4, v0
-        0x7E1E_0507, // v_readfirstlane_b32 s15, v7
-        0x806A_870F, // s_add_u32 vcc_lo, s15, 7
-        // B2:
-        0xBEFE_030C, // s_mov_b32 exec_lo, s12
-        0x4A04_006A, // v_add_nc_u32 v2, vcc_lo, v0
         V_LSHLREV_V1_2_V0,
         GLOBAL_STORE_V2_AT_V1[0],
         GLOBAL_STORE_V2_AT_V1[1],
         S_ENDPGM,
     ];
-    assert_eq!(refusal32(&w), None);
-    for (data, limit) in [(0u32, 0u32), (0, 10), (7, 0), (7, 10)] {
-        let flag = (data << 8) | limit;
     assert_eq!(refusal(&w), None);
 
     let Some(mut t) = title() else { return };
@@ -4884,8 +5014,42 @@ fn wave32_first_lane_branch_eliminates_uninitialized_sgpr_edge_on_metal() {
         // swapping `s[8:9]` with `(flag, ~flag)`). Lanes with `(lane & 7) < 2` leave before pass 3.
         let want: Vec<u32> =
             (0..128u32).map(|l| flag.wrapping_add(u32::from((l & 7) >= 2))).collect();
+        assert_eq!(got, want, "flag={flag:#x}");
+    }
+}
+
+/// Wave32 three-XOR `s_xor_b64` swap of `(data_lo, mask_hi)` (`s[10:11]`) with `(5, 9)`
+/// (`s[20:21]`): verifies that `s20` receives the low-dword data directly, `s21` receives the
+/// high-dword compare mask, `s[10:11]` receives `(5, 9)`, and `SCC` of the second `s_xor_b64`
+/// reflects `(s20 | s21) != 0` across all four `(data == 0 / != 0) x (mask == 0 / != 0)` cases.
+#[test]
+fn wave32_xor_swap_with_mask_in_high_dword_preserves_data_mask_and_scc_on_metal() {
+    let w = [
+        0x8705_BF04u32, // s_and_b32 s5, s4, 63 (limit)
+        0x900A_8804,    // s_lshr_b32 s10, s4, 8 (low dword data)
+        0xD4C4_000B,
+        0x0002_0005,    // v_cmp_gt_u32_e64 s11, s5, v0 (high dword mask: v0 < limit)
+        0xBE94_0385,    // s_mov_b32 s20, 5
+        0xBE95_0389,    // s_mov_b32 s21, 9
+        0x898A_140A,    // s_xor_b64 s[10:11], s[10:11], s[20:21]
+        0x8994_140A,    // s_xor_b64 s[20:21], s[10:11], s[20:21] (s20: data, s21: mask, SCC: (s20|s21)!=0)
+        0x850C_80FF,
+        100,            // s_cselect_b32 s12, 100, 0 (reads SCC)
+        0x898A_140A,    // s_xor_b64 s[10:11], s[10:11], s[20:21] (s10: 5, s11: 9)
+        0xD501_0002,
+        0x0055_1480,    // v_cndmask_b32_e64 v2, 0, 10, s21
+        0x4A04_0414,    // v_add_nc_u32 v2, s20, v2
+        0x4A04_040C,    // v_add_nc_u32 v2, s12, v2
+        0x4A04_040A,    // v_add_nc_u32 v2, s10, v2
+        0x4A04_040B,    // v_add_nc_u32 v2, s11, v2
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
     assert_eq!(refusal32(&w), None);
-    for flag in [0u32, 100, 0x1234_5600] {
+    for (data, limit) in [(0u32, 0u32), (0, 10), (7, 0), (7, 10)] {
+        let flag = (data << 8) | limit;
         let got = run32(&w, flag);
         if got.is_empty() {
             return;
@@ -4895,7 +5059,5 @@ fn wave32_first_lane_branch_eliminates_uninitialized_sgpr_edge_on_metal() {
             .map(|l| data + if l < limit { 10 } else { 0 } + scc_bonus + 5 + 9)
             .collect();
         assert_eq!(got, want, "data={data} limit={limit}");
-        let want: Vec<u32> = (0..32u32).map(|l| flag.wrapping_add(7).wrapping_add(l)).collect();
-        assert_eq!(got, want, "flag={flag:#x}");
     }
 }

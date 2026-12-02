@@ -65,8 +65,8 @@ pub trait Observer: Send + Sync {
     /// A pool was allocated (`XMemAllocatePhysicalPages`), before any page of
     /// it is handed out.
     fn pool_created(&self, _pool: &PoolInfo) {}
-    /// Every page of the pool is freed and unmapped: drop what wraps
-    /// [`PoolInfo::base`], which is unmapped when this returns.
+    /// Every page of the pool is freed and unmapped. The pool's own mapping stays live through
+    /// this call unless a holding observer releases it with [`let_go_of_pool`].
     fn pool_released(&self, _pool: &PoolInfo) {}
     /// `[at, at + len)` of title memory now shows `[offset, offset + len)` of
     /// the pool (what it showed before is gone, see `unmapped`), before the
@@ -189,17 +189,16 @@ impl Drop for Pool {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.info.id);
-        let mut held = false;
-        if let Some(observer) = observer() {
-            observer.pool_released(&self.info);
-            held = observer.holds_released_pools();
-        }
-        // SAFETY: `pool` is not used after this.
+        // SAFETY: this drop takes the only owner and never accesses the field again.
         let pool = unsafe { std::mem::ManuallyDrop::take(&mut self.pool) };
-        if held {
-            HELD.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(self.info.id, pool);
+        if let Some(observer) = observer() {
+            if observer.holds_released_pools() {
+                // The consumer can acknowledge the release as soon as the callback publishes it.
+                HELD.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(self.info.id, pool);
+            }
+            observer.pool_released(&self.info);
         }
     }
 }
@@ -365,8 +364,10 @@ fn report_written(shown: &[usize]) {
         tests::REPORTED.with(|r| r.borrow_mut().push(page));
         #[cfg(windows)]
         drop(baremetal_gpu::kernel_will_write(page, PAGE));
-        #[cfg(not(windows))]
-        let _ = page; // the GPU reads title memory itself
+        #[cfg(target_os = "macos")]
+        baremetal_gpu::native::note_texture_write(page, PAGE);
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let _ = page;
     }
 }
 
@@ -389,7 +390,7 @@ fn physical() -> MutexGuard<'static, Physical> {
 
 /// Whether owners are kept and conflicts logged: the switch, and always in this crate's tests.
 pub(crate) fn tracing_owners() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("BAREMETAL_TRACE_OWNERS").is_some());
+    static ON: LazyLock<bool> = LazyLock::new(|| baremetal_core::switches::TRACE_OWNERS.on());
     cfg!(test) || *ON
 }
 
@@ -461,18 +462,6 @@ impl Owner {
 
 /// Where title code called the host call this thread is in, as the bridge left it.
 pub(crate) fn title_return() -> usize {
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    {
-        use baremetal_loader::native::teb;
-        // SAFETY: a word inside the calling thread's TEB block.
-        unsafe {
-            teb::current()
-                .add(teb::OFF_IN_HOST_RET)
-                .cast::<usize>()
-                .read_volatile()
-        }
-    }
-    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
     0
 }
 
@@ -539,7 +528,7 @@ pub(crate) fn pool_of(page: usize) -> usize {
 pub(crate) fn conflict(case: &'static str, first: &Held, second: &Held) {
     #[cfg(test)]
     TRIPS.with(|t| t.borrow_mut().push((case, first.pool, second.pool)));
-    tracing::warn!(case, %first, %second, "BAREMETAL_TRACE_OWNERS");
+    tracing::warn!(case, %first, %second, "BAREMETAL_TRACE_OWNERS: two owners share pages");
 }
 
 /// The first view overlapping `[base, base + len)`.
@@ -1114,8 +1103,24 @@ fn map_fresh_scatter(addresses: &[*mut c_void], pages: &[usize]) -> Option<(usiz
     {
         return None;
     }
+    // A refused run (a page not the title's, or two reservations) batches its longest accepted
+    // prefix, as page by page would map it; a prefix under 2 goes page by page (#528).
+    // Every prefix of an accepted range is accepted, so a binary search finds it.
+    let mut run = run;
     if !may_map(&physical, base, run * PAGE) {
-        return Some((run, false));
+        let (mut accepted, mut refused) = (0, run);
+        while refused - accepted > 1 {
+            let mid = (accepted + refused) / 2;
+            if may_map(&physical, base, mid * PAGE) {
+                accepted = mid;
+            } else {
+                refused = mid;
+            }
+        }
+        if accepted < 2 {
+            return None;
+        }
+        run = accepted;
     }
     let first = first.clone();
     let slice_at = |k| Slice {
@@ -1403,13 +1408,18 @@ mod tests {
     /// A reservation of `n` 64 KiB pages, as titles make them for mapping (a region of ours, so
     /// physical pages may be mapped there).
     fn reserve(n: usize) -> *mut c_void {
+        reserve_at(std::ptr::null_mut(), n)
+    }
+
+    /// [`reserve`] at `base` (null if taken), or anywhere for a null `base`.
+    fn reserve_at(base: *mut c_void, n: usize) -> *mut c_void {
         use super::super::xmem::{PAGES_64K, XMemVirtualAlloc};
         #[cfg(windows)]
         use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_READWRITE};
         #[cfg(not(windows))]
         use super::super::xmem_posix::{MEM_RESERVE, PAGE_READWRITE};
         XMemVirtualAlloc(
-            std::ptr::null_mut(),
+            base,
             n * PAGE,
             MEM_RESERVE | PAGES_64K,
             0,
@@ -1801,6 +1811,115 @@ mod tests {
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
     }
 
+    /// A batched scatter run refused over host memory keeps the pages before the refused one,
+    /// as the page-by-page path does (#528, was #499).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn refused_scatter_run_keeps_the_successful_prefix() {
+        use super::super::xmem_posix::release_reservation;
+        let pages = allocate(2);
+        // Unmaps what is left of the host mapping: around the hole, never in it.
+        let unmap_host = |host: *mut c_void, hole: *mut c_void| {
+            // SAFETY: the parts of our own mapping before and after the hole.
+            unsafe {
+                if hole != host {
+                    assert_eq!(libc::munmap(host, hole as usize - host as usize), 0);
+                }
+                let end = host as usize + 4 * PAGE;
+                assert_eq!(libc::munmap(at(hole, 1), end - at(hole, 1) as usize), 0);
+            }
+        };
+        // A 64 KiB reservation of ours followed directly by a host mapping that is not the
+        // title's. The hole is reserved at once: another test may map there otherwise.
+        let (host, hole) = (0..8)
+            .find_map(|_| {
+                // SAFETY: a fresh anonymous mapping of our own.
+                let host = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        4 * PAGE,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANON,
+                        -1,
+                        0,
+                    )
+                };
+                assert_ne!(host, libc::MAP_FAILED);
+                let hole = (host as usize).next_multiple_of(PAGE) as *mut c_void;
+                // SAFETY: inside the mapping above; the page after it stays mapped.
+                assert_eq!(unsafe { libc::munmap(hole, PAGE) }, 0);
+                if reserve_at(hole, 1) == hole {
+                    return Some((host, hole));
+                }
+                unmap_host(host, hole);
+                None
+            })
+            .expect("a reservation next to a host mapping");
+        // SAFETY: the host page after the hole is mapped read-write.
+        unsafe { at(hole, 1).cast::<u8>().write(0x5a) };
+
+        // Both pages are consecutive slices of one pool at consecutive addresses: one batch.
+        let addresses = [hole, at(hole, 1)];
+        assert_eq!(
+            XMemMapPhysicalPagesScatter(addresses.as_ptr(), 2, pages.as_ptr()),
+            0
+        );
+        assert!(mapped(hole), "the page before the refused one is mapped");
+        assert!(view_at(&physical(), hole as usize).is_some());
+        assert!(view_at(&physical(), at(hole, 1) as usize).is_none());
+        // SAFETY: the host mapping is untouched.
+        assert_eq!(unsafe { at(hole, 1).cast::<u8>().read() }, 0x5a);
+
+        assert_eq!(XMemMapPhysicalPages(hole, 1, std::ptr::null()), hole);
+        release_reservation(hole as usize);
+        unmap_host(host, hole);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    /// A batched scatter run across two adjacent reservations maps both, one batch for each
+    /// (#528, was #499): one region must hold a run for it to be accepted whole.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn scatter_runs_cross_adjacent_reservations() {
+        use super::super::xmem_posix::release_reservation;
+        let pages = allocate(4);
+        let (a, b) = (0..8)
+            .find_map(|_| {
+                let p = reserve(4);
+                release_reservation(p as usize);
+                let a = reserve_at(p, 2);
+                if a.is_null() {
+                    return None;
+                }
+                let b = reserve_at(at(p, 2), 2);
+                if b.is_null() {
+                    release_reservation(a as usize);
+                    return None;
+                }
+                Some((a, b))
+            })
+            .expect("two adjacent reservations");
+        let addresses = [0, 1, 2, 3].map(|k| at(a, k));
+        let before = MAPS.with(std::cell::Cell::get);
+        assert_eq!(
+            XMemMapPhysicalPagesScatter(addresses.as_ptr(), 4, pages.as_ptr()),
+            1
+        );
+        assert!(addresses.iter().all(|&p| mapped(p)));
+        assert_eq!(MAPS.with(std::cell::Cell::get) - before, 2);
+        // SAFETY: both views are mapped read-write; each shows its own page.
+        unsafe {
+            at(a, 3).cast::<u8>().write(7);
+            assert_eq!(at(b, 1).cast::<u8>().read(), 7);
+        }
+
+        for p in [a, b] {
+            assert_eq!(XMemMapPhysicalPages(p, 2, std::ptr::null()), p);
+            release_reservation(p as usize);
+        }
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
     #[test]
     fn runs_group_consecutive_pages_of_one_allocation() {
         let (a, b) = (allocate(3), allocate(1));
@@ -1978,6 +2097,8 @@ mod tests {
 
     thread_local! {
         static EVENTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// Acknowledge the next release immediately, as a GPU consumer with no outstanding work.
+        static ACK_ON_RELEASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Whether [`Log`] holds released pools on this thread.
         static HOLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
@@ -1996,6 +2117,9 @@ mod tests {
         }
         fn pool_released(&self, pool: &PoolInfo) {
             EVENTS.with(|e| e.borrow_mut().push(format!("released {}", pool.len)));
+            if ACK_ON_RELEASE.with(|ack| ack.replace(false)) {
+                let_go_of_pool(pool.id);
+            }
         }
         fn mapped(&self, at: usize, len: usize, pool: &PoolInfo, offset: usize) {
             EVENTS.with(|e| {
@@ -2009,6 +2133,19 @@ mod tests {
         fn holds_released_pools(&self) -> bool {
             HOLD.with(std::cell::Cell::get)
         }
+    }
+
+    #[test]
+    fn an_immediate_release_acknowledgement_leaves_no_held_pool() {
+        log_observer();
+        let pool = Pool::new(PAGE).unwrap();
+        let id = pool.info.id;
+        HOLD.with(|hold| hold.set(true));
+        ACK_ON_RELEASE.with(|ack| ack.set(true));
+        drop(pool);
+        HOLD.with(|hold| hold.set(false));
+        assert!(!ACK_ON_RELEASE.with(std::cell::Cell::get), "observer saw the release");
+        assert!(!HELD.lock().unwrap().contains_key(&id), "acknowledged pool still held");
     }
 
     /// An observer that holds released pools keeps a pool's own mapping, and its bytes, after the
